@@ -335,7 +335,161 @@ A **Subdomain** describes the business problem space. A **Bounded Context** defi
 
 ## 2. Architecture Decision
 
-> **Placeholder — intentionally not designed yet.**
+This section documents the selected architecture decisions for the Backend Architecture Challenge. It justifies the architectural style and boundary strategy without yet designing concrete modules, integration flows, persistence structures, or deployment topology.
+
+### 2.1 Architectural Problem
+
+The reviewed domain is not a single uniform model. It contains several meaningful Bounded Contexts, including Booking, Commercial Relationship, Pricing & Quotation, Voyage & Capacity, Payment & Settlement, and Shipment Execution. Each context owns different language, rules, and invariants, so architecture is needed to preserve those boundaries in implementation rather than collapsing everything into one shared model.
+
+The Booking lifecycle also crosses multiple domain authorities. Booking confirmation depends on Agreement eligibility, Quotation validity, capacity reservation, and payment or deferred-payment conditions that are not all owned by Booking itself. The architecture therefore must support cross-domain collaboration while keeping responsibility for each business decision inside the correct domain authority.
+
+At the same time, several Aggregates require local strong consistency. Booking lifecycle transitions, Quotation validity decisions, capacity reservation rules, and payment-settlement safety are all examples of decisions that must remain internally consistent within their own Aggregate boundaries. That favors an architecture where Aggregate transactions are local and strongly consistent.
+
+The full Booking workflow must not become one large transaction. The end-to-end process spans multiple domains with different authorities and different failure cases. Treating the entire workflow as a single transaction would blur ownership, increase coupling, and create an unrealistic consistency model across distinct business decisions. Cross-domain failure handling is therefore required, but it should be handled explicitly rather than by pretending the whole workflow is one atomic unit.
+
+The challenge scope also matters. Only one vertical slice must be implemented, so the architecture should create strong boundaries without paying the full cost of distributed infrastructure up front. The domain is meaningful enough to require explicit modularity, but the current scope does not justify unnecessary distributed-system complexity.
+
+### 2.2 Selected Architecture — Modular Monolith
+
+The selected system architecture is a Modular Monolith. This provides explicit module boundaries inside one deployable application, allowing the solution to reflect the domain structure without introducing premature runtime distribution.
+
+A Modular Monolith fits this challenge because it supports:
+
+- explicit module boundaries aligned to domain responsibilities;
+- controlled dependencies between modules rather than unrestricted coupling;
+- independent domain models inside each module;
+- local transactions inside module-owned consistency boundaries;
+- simpler development and deployment for a single-team challenge scope;
+- easier testing, including fast local and integration testing;
+- lower operational complexity than a distributed system;
+- preservation of DDD boundaries in code;
+- future extraction capability if some modules later justify becoming separate services.
+
+This choice is important because Modular Monolith does not mean one shared Domain Model. It does not permit unrestricted access between modules, shared ORM entities, or arbitrary cross-module database access. Each module must keep its own model private, expose only explicit contracts, and prevent other modules from directly manipulating its persistence model.
+
+In other words, the value of the Modular Monolith is boundary discipline with simpler operations. The application is deployed as one unit, but the codebase is not treated as one undifferentiated model.
+
+### 2.3 Lightweight Hexagonal Architecture
+
+Inside each business module, the selected internal architecture is Lightweight Hexagonal Architecture applied pragmatically rather than ceremonially.
+
+The intended shape is:
+
+```text
+Driving adapters
+    ↓
+Application
+    ↓
+Domain
+    ↑
+Ports
+    ↑
+Driven adapters / Infrastructure
+```
+
+The purpose is to keep the Domain independent of delivery and infrastructure concerns. Domain logic must not depend on ASP.NET Core, EF Core, PostgreSQL, messaging technology, payment SDKs, or external APIs. Those technologies belong in adapters and infrastructure around the Domain, not inside it.
+
+This is intentionally lightweight. The goal is not to create interfaces for every class or to introduce abstraction layers by default. Abstractions should exist only when they are justified. In this design, every abstraction must satisfy at least one of the following:
+
+1. Protect the Domain from technology.
+2. Express a meaningful module or Bounded Context boundary.
+3. Provide meaningful testability.
+
+If an abstraction satisfies none of those conditions, it should not exist. This keeps the architecture disciplined without becoming ceremonial. The result is a module structure where the Domain remains clean and technology-independent, while the application layer coordinates use cases and adapters handle transport, persistence, and external integration details.
+
+### 2.4 Microservice-Ready Boundary Strategy
+
+The evolution principle is "Microservice-ready, not Microservice-first."
+
+That means future extraction capability should come from disciplined boundaries now, not from introducing distributed infrastructure before there is operational evidence that it is needed. The current architecture should preserve the option to extract, but it should not assume that every module will eventually become a Microservice.
+
+This boundary strategy establishes the following rules:
+
+- each module owns its Domain Model;
+- internal Domain types are private to the owning module;
+- modules communicate through explicit contracts;
+- no shared ORM entities between modules;
+- no direct manipulation of another module's persistence model;
+- cross-module references use IDs or contract data;
+- no cross-module object graph navigation;
+- Aggregate transactions remain local;
+- module dependencies must be controlled.
+
+These rules matter more than whether the system currently runs in one process or many. If boundaries stay explicit, the system can evolve later with less rework. If boundaries erode, later extraction becomes difficult regardless of the initial architectural label.
+
+### 2.5 Rejected Alternative — Microservices
+
+Microservices are rejected for the current stage, not because they are inherently bad, but because their additional cost is currently unjustified.
+
+The domain does have meaningful boundaries, but there is currently insufficient evidence requiring independent deployment, independent scaling, independent team ownership, process-level fault isolation, different technology stacks, or independent operational lifecycle management. The challenge does not establish those needs strongly enough to justify a distributed architecture now.
+
+Choosing Microservices at this stage would introduce costs that are disproportionate to the current scope:
+
+- network failure modes between domains that currently can collaborate in-process;
+- distributed consistency concerns across business operations;
+- broader use of eventual consistency as an architectural default;
+- messaging complexity for cross-service communication;
+- observability complexity across process boundaries;
+- deployment complexity for multiple independently running services;
+- harder local development and testing.
+
+Those costs can be justified when operational or organizational requirements demand them. For this challenge, they would be premature. The architecture needs strong boundaries, but it does not yet need the complexity of distributed deployment.
+
+### 2.6 Trade-offs
+
+The main benefits of the Modular Monolith are:
+
+- simpler deployment;
+- easier development;
+- simpler testing;
+- lower operational overhead;
+- easier local transactions;
+- domain boundaries can still be enforced;
+- easier initial evolution while domain knowledge is incomplete.
+
+The main risks are:
+
+- accidental module coupling;
+- developers bypassing contracts;
+- shared-database temptation;
+- whole-application deployment;
+- future extraction becomes difficult if boundaries erode.
+
+These risks are real, but they are mitigated by boundary enforcement. If modules keep their own Domain Models private, depend only on explicit contracts, avoid shared ORM entities, avoid direct cross-module persistence access, and keep Aggregate transactions local, then the Modular Monolith preserves most of the architectural benefits that matter at this stage. The primary failure mode is not "being a monolith"; it is allowing module boundaries to decay.
+
+### 2.7 Future Revisit Conditions
+
+The decision should be revisited if some module later shows clear need for extraction based on operational or organizational evidence such as:
+
+- independent scaling needs;
+- independent deployment cadence;
+- separate team ownership;
+- strong fault-isolation requirements;
+- substantially different workload characteristics;
+- independent operational or SLA requirements;
+- domain boundaries becoming stable and well understood.
+
+A Bounded Context alone is not sufficient justification for a Microservice. A Bounded Context defines a domain-model boundary. Microservice extraction is a runtime and operational decision that should be driven by real system pressures, not by terminology alone.
+
+### 2.8 Decision Summary
+
+Selected:
+Modular Monolith
+
+Internal module architecture:
+Lightweight Hexagonal Architecture
+
+Domain modelling:
+DDD
+
+Evolution:
+Microservice-ready, not Microservice-first
+
+Rejected for now:
+Microservices
+
+Main reason:
+The system needs strong explicit domain boundaries, but does not yet need independent deployment or distributed-system complexity.
 
 ---
 

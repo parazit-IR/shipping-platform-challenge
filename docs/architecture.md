@@ -1388,7 +1388,426 @@ These rules preserve the reviewed domain boundaries while still allowing necessa
 
 ## 6. Main Booking Sequence
 
-> **Placeholder — intentionally not designed yet.**
+This section designs the logical coordination of the main Booking fulfilment flow:
+
+`AcceptQuotation -> ReserveCapacity -> ProcessPayment / ValidateCredit -> ConfirmBooking -> CreateShipment`
+
+The purpose is to define how this cross-context workflow is coordinated without redesigning the Domain Model, collapsing Bounded Contexts, or choosing premature technical integration mechanisms.
+
+### 6.1 Architectural Problem
+
+This flow requires explicit coordination because it crosses multiple domain authorities:
+
+- Pricing & Quotation
+- Voyage & Capacity
+- Commercial Relationship
+- Payment & Settlement
+- Booking
+- Shipment Execution
+
+Each authority owns its own business decision and its own Aggregate transaction boundary. The complete flow therefore must not be represented as:
+
+- one Aggregate;
+- one database transaction;
+- one large Booking method;
+- one chain where each downstream module knows and invokes the next module.
+
+That constraint matters because each step is authoritative in a different context:
+
+- Pricing & Quotation owns Quotation acceptance.
+- Voyage & Capacity owns reservation and the no-overbooking decision.
+- Commercial Relationship owns Agreement and commercial-term authority.
+- Payment & Settlement owns settlement lifecycle and outcome.
+- Booking owns Booking confirmation.
+- Shipment Execution owns Shipment creation and Shipment lifecycle.
+
+The full flow `AcceptQuotation -> ReserveCapacity -> ProcessPayment / ValidateCredit -> ConfirmBooking -> CreateShipment` therefore spans multiple local decisions rather than one atomic business operation.
+
+To preserve those boundaries:
+
+- Pricing must not invoke Voyage.
+- Voyage must not invoke Payment.
+- Payment must not invoke Booking.
+- Booking Domain must not invoke Shipment.
+
+If process knowledge were embedded in those domains, workflow coordination would leak into the wrong places and blur ownership of both domain decisions and failure handling.
+
+### 6.2 Compare Coordination Options
+
+#### Option A — Direct module-to-module workflow chaining
+
+One possible approach is a direct chain such as:
+
+`Pricing -> Voyage -> Payment -> Booking -> Shipment`
+
+This looks simple at first, but it has clear costs:
+
+- coupling increases because each module must know which workflow step comes next;
+- workflow visibility decreases because no single place represents the full fulfilment process;
+- failure handling becomes harder because stop points and already-committed state are spread across multiple modules;
+- retry complexity increases because each module would need partial knowledge of whether and when the wider workflow should continue;
+- responsibility leakage occurs because modules start carrying process knowledge that does not belong to their own domain authority;
+- future extraction becomes harder because the chain embeds workflow dependencies directly into domain-facing module interactions;
+- testability becomes worse because end-to-end process behavior is distributed across several modules instead of being coordinated explicitly.
+
+Most importantly, a chained workflow spreads process knowledge across domain modules. Instead of each context owning its own business decision, each context starts to know part of the overall fulfilment sequence. That is the wrong boundary: the domain modules should own business decisions, while the cross-context workflow should be coordinated separately.
+
+#### Option B — Explicit Process Manager
+
+The alternative is an explicit Application-level Process Manager, here named:
+
+`BookingFulfilmentProcessManager`
+
+This Process Manager:
+
+- is not an Aggregate;
+- is not an Entity;
+- is not a Bounded Context;
+- is not a new business module;
+- contains no core domain invariants owned by other contexts;
+- does not mutate Aggregates directly;
+- coordinates through explicit module contracts;
+- remembers or derives workflow progress where necessary;
+- determines the next process step from authoritative outcomes.
+
+Its role is process coordination, not domain decision ownership.
+
+Compared with direct chaining, this approach improves:
+
+- coupling, because the sequence is centralized instead of distributed across domain modules;
+- workflow visibility, because the fulfilment path is explicit in one coordination component;
+- failure handling clarity, because stop points can be defined against authoritative outcomes;
+- retry reasoning, because process advancement is coordinated in one place rather than leaked into multiple contexts;
+- responsibility separation, because domain modules remain focused on their own decisions;
+- future extraction readiness, because the workflow boundary is explicit rather than hidden inside module-to-module calls;
+- testability, because the coordination logic can be verified independently of domain-internal invariants.
+
+### 6.3 Candidate Decision
+
+The candidate decision is to select the explicit Process Manager approach.
+
+The `BookingFulfilmentProcessManager` should be placed conceptually in:
+
+`Booking Module -> Application layer`
+
+This location is justified because the workflow exists to advance the Booking commercial commitment through authoritative decisions owned elsewhere. Booking remains the central commitment lifecycle that the process is trying to advance toward `BookingConfirmed`, but Booking does not own Agreement eligibility, Quotation acceptance, capacity reservation, settlement outcome, or Shipment lifecycle.
+
+The placement is therefore not justified by saying Booking owns all other domains. It is justified because:
+
+- Commercial Relationship owns Agreement and commercial eligibility.
+- Pricing & Quotation owns Quotation.
+- Voyage & Capacity owns capacity.
+- Payment & Settlement owns settlement.
+- Shipment Execution owns Shipment lifecycle.
+- Booking remains the central commitment lifecycle whose progression depends on those authoritative outcomes.
+
+The Process Manager coordinates those decisions but does not own them. No separate Workflow Bounded Context or Workflow Module is introduced because there is no new business evidence requiring one.
+
+### 6.4 Main Happy-Path Sequence
+
+#### Step 1 — Accept Quotation
+
+**Actor**
+
+Customer
+
+**Authority**
+
+Pricing & Quotation
+
+**Logical interaction**
+
+`Customer -> AcceptQuotation`
+
+Pricing & Quotation validates:
+
+- quotation identity;
+- expiration;
+- acceptance rules.
+
+If valid, the authoritative outcome is:
+
+`QuotationAccepted`
+
+Booking does not perform Quotation acceptance.
+
+#### Step 2 — Start / Advance Booking Fulfilment
+
+The `BookingFulfilmentProcessManager` observes or receives the authoritative `QuotationAccepted` outcome associated with the relevant Booking.
+
+It then advances the fulfilment process.
+
+At this stage, the architecture does not decide whether that outcome crosses the boundary through:
+
+- a direct in-process call;
+- a Domain Event;
+- an Integration Event;
+- a message broker.
+
+The only conclusion here is that an authoritative outcome crosses the boundary and is used to advance process coordination.
+
+#### Step 3 — Reserve Capacity
+
+The Process Manager requests capacity reservation from Voyage & Capacity.
+
+Conceptually:
+
+`BookingFulfilmentProcessManager -> Voyage & Capacity -> ReserveCapacity`
+
+The input is limited to contract information such as:
+
+- `BookingId`
+- `VoyageId`
+- capacity demand
+
+Voyage & Capacity owns:
+
+- availability decision;
+- reservation;
+- no-overbooking invariant.
+
+The authoritative outcomes are:
+
+- `CapacityReserved`
+- `CapacityReservationRejected`
+
+The Process Manager must not modify Voyage capacity itself.
+
+#### Step 4 — Determine Applicable Commercial Arrangement
+
+The challenge supports three possibilities:
+
+1. Immediate payment
+2. Deferred payment
+3. Credit-based confirmation
+
+The exact owner and criteria for selecting the arrangement remain partially unresolved under H-09a, H-09b, and H-17.
+
+This sequence therefore stays conservative. Where authoritative commercial terms are already available from Commercial Relationship, the Process Manager may consume those terms or an applicable arrangement result if such authority already exists.
+
+This section does not introduce:
+
+- a new PaymentArrangement Aggregate;
+- a Credit Aggregate;
+- deferred-payment approval rules;
+- credit reservation rules.
+
+#### Step 5A — Immediate Payment
+
+If immediate payment applies, the Process Manager requests settlement processing or initiation from Payment & Settlement.
+
+Conceptually:
+
+`BookingFulfilmentProcessManager -> Payment & Settlement -> Process / initiate settlement`
+
+Payment & Settlement owns:
+
+- Payment lifecycle;
+- settlement outcome;
+- protection against repeated successful settlement.
+
+The authoritative outcomes are:
+
+- `PaymentSucceeded`
+- `PaymentFailed`
+
+This section does not decide technical callback handling, Inbox, Outbox, retry, DLQ, or provider protocol.
+
+#### Step 5B — Credit-based Confirmation
+
+If authoritative business rules indicate credit-based confirmation, the process is represented conservatively.
+
+Commercial Relationship may provide:
+
+- Agreement credit terms;
+- existing commercial credit evidence where supported by the reviewed model.
+
+The workflow may continue only once authoritative `CreditApproved` evidence exists.
+
+The exact owner of that approval remains unresolved under H-17. This section does not invent where credit reservation, consumption, restoration, or concurrency lives.
+
+#### Step 5C — Deferred Payment
+
+Deferred payment remains explicitly unresolved.
+
+This branch is represented only as:
+
+`Deferred-payment condition -> unresolved business condition / hotspot H-09b`
+
+No command or event is invented here to complete that branch.
+
+#### Step 6 — Confirm Booking
+
+The Process Manager may request Booking confirmation only after it has authoritative evidence for:
+
+- eligible Agreement or other required commercial evidence;
+- valid accepted Quotation;
+- successful capacity reservation;
+- applicable payment, credit, or deferred-payment condition satisfied.
+
+Booking owns the decision:
+
+`ConfirmBooking`
+
+The Booking Aggregate validates its own transition. If successful, the authoritative outcome is:
+
+`BookingConfirmed`
+
+The Process Manager does not set Booking status directly.
+
+#### Step 7 — Create Shipment
+
+After authoritative `BookingConfirmed` evidence exists, the Process Manager requests Shipment creation.
+
+Conceptually:
+
+`BookingFulfilmentProcessManager -> Shipment Execution -> CreateShipment`
+
+Shipment Execution owns:
+
+- Shipment creation validity;
+- Shipment lifecycle.
+
+Shipment must verify or consume authoritative confirmed-Booking evidence.
+
+If successful, the authoritative outcome is:
+
+`ShipmentCreated`
+
+If creation fails:
+
+`ShipmentCreationFailed`
+
+Under approved assumption A-10, `ShipmentCreationFailed` does not automatically revert `BookingConfirmed`. Recovery is deferred to Section 7.
+
+### 6.5 Transaction Boundaries
+
+Every state-changing Aggregate decision keeps its own local transaction boundary.
+
+Conceptually:
+
+```text
+[Quotation acceptance transaction COMMIT]
+        ↓
+[Capacity reservation transaction COMMIT]
+        ↓
+[Payment / settlement transaction COMMIT]
+        ↓
+[Booking confirmation transaction COMMIT]
+        ↓
+[Shipment creation transaction COMMIT]
+```
+
+These are separate committed steps. They are not wrapped in one transaction, and this section does not introduce distributed transactions or two-phase commit.
+
+### 6.6 Process Manager Responsibility
+
+If the `BookingFulfilmentProcessManager` is selected, it may and may not do the following.
+
+**May**
+
+- track workflow progress;
+- correlate `BookingId` and relevant outcome references;
+- determine which process step is next based on authoritative outcomes;
+- invoke explicit module capabilities;
+- prevent the same workflow step from being advanced twice at the process-coordination level where required;
+- stop and record a failed or waiting process state.
+
+**Must not**
+
+- calculate prices;
+- determine Agreement eligibility;
+- modify Voyage capacity;
+- decide Payment success;
+- bypass Booking invariants;
+- create Shipment state directly;
+- contain business rules belonging to another Bounded Context;
+- directly access another module's persistence.
+
+This section does not yet design the Process Manager database representation.
+
+### 6.7 Sync vs Async
+
+This section does not blindly label every interaction synchronous or asynchronous. The important distinction is between the logical requirement of the business flow and the later technical choice of transport mechanism.
+
+The minimum architectural conclusions justified now are:
+
+- Quotation acceptance requires an authoritative acceptance result before fulfilment can advance.
+- Capacity reservation requires an authoritative reservation outcome before fulfilment can advance toward confirmation.
+- Booking confirmation requires authoritative prerequisite outcomes before it may be attempted.
+- Shipment creation requires authoritative confirmed-Booking evidence before it may be attempted.
+- Payment may involve a later authoritative provider-related settlement outcome rather than an immediately final business outcome.
+
+None of those logical conclusions automatically determines HTTP, messaging, in-process invocation, or any other transport mechanism.
+
+Where transport-level sync or async cannot yet be selected without the reliability design, the final transport decision is deferred to Sections 7–8.
+
+### 6.8 Failure Stop Points
+
+Section 6 identifies where the happy path stops and which authoritative state already exists. It does not yet design compensation, retry, or recovery mechanisms.
+
+**Quotation acceptance fails**
+
+- The process stops before fulfilment advances.
+- No accepted Quotation exists.
+
+**Capacity reservation fails**
+
+- `CapacityReservationRejected`
+- Booking cannot continue toward confirmation.
+- The accepted Quotation outcome may already exist.
+
+**Payment fails**
+
+- `PaymentFailed`
+- Booking cannot confirm.
+- Reserved-capacity consequence remains hotspot H-08.
+
+**Credit is rejected**
+
+- Credit-based progression stops.
+- Booking cannot confirm.
+- Credit lifecycle and concurrency remain hotspot H-17.
+
+**Deferred-payment requirement is unresolved**
+
+- The process stops in a waiting or unresolved state.
+- Deferred-payment satisfaction remains hotspot H-09b.
+
+**Booking confirmation fails**
+
+- Booking remains unconfirmed.
+- Earlier authoritative outcomes may already exist, such as accepted Quotation, reserved capacity, or payment outcome.
+- Shipment creation must not occur.
+
+**Shipment creation fails**
+
+- `ShipmentCreationFailed`
+- Booking remains `Confirmed` under A-10.
+- Recovery is deferred to Section 7.
+
+### 6.9 Sequence Diagram
+
+The sequence diagram for this flow is maintained in [booking-sequence.md](diagrams/booking-sequence.md).
+
+It shows the logical happy path and key branch points using Bounded Context names where domain authority matters. It is intentionally not a Microservice diagram and does not decide concrete transport or runtime infrastructure.
+
+### 6.10 Important Open Questions
+
+The following open questions remain unresolved and are preserved here:
+
+- H-05 accepted Quotation validity after expiration
+- H-07 Capacity Reservation expiration
+- H-08 Capacity after Payment failure
+- H-09a payment arrangement selection and ownership
+- H-09b deferred-payment satisfaction
+- H-10 Business Payment Retry
+- H-11 Shipment creation failure recovery
+- H-12 cancellation consequences
+- H-13 refund / cancellation fee rules
+- H-17 credit lifecycle / concurrency
+
+Section 6 does not resolve them.
 
 ---
 

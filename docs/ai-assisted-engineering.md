@@ -1458,3 +1458,387 @@ The final reviewed decisions are:
 - concrete sync/async and reliability mechanisms remain deferred.
 
 This review prevented the AI-generated sequence from turning process coordination into Domain ownership, from visually bypassing failure conditions, or from resolving unresolved business rules merely to complete the diagram.
+
+## AI-Assisted Consistency and Failure Handling Review
+
+AI was used to produce an initial consistency and failure-handling design for the required Booking fulfilment scenarios.
+
+The generated design was reviewed against the approved Domain Design, Main Booking Sequence, business invariants, accepted assumptions, and unresolved hotspots.
+
+The review focused on preventing architectural mechanisms from silently inventing missing business rules.
+
+### 1. Compensation Was Separated from Transaction Rollback
+
+**AI-assisted design reviewed**
+
+Several failure scenarios involved actions that had already committed in another Aggregate.
+
+This created a risk of describing recovery as if an earlier database transaction could simply be rolled back.
+
+**Candidate correction**
+
+I explicitly distinguished:
+
+- local transaction rollback before commit;
+- compensating business action after another Aggregate has already committed.
+
+For example:
+
+`ReserveCapacity`
+→ transaction commits
+
+later:
+
+`BookingCancelled`
+→ `ReleaseCapacity`
+
+`ReleaseCapacity` is not a rollback of the previous capacity transaction.
+
+It is a new business operation owned by Voyage & Capacity.
+
+The Process Manager may coordinate that action, but it must not directly modify capacity.
+
+---
+
+### 2. Payment Failure Did Not Automatically Release Capacity
+
+**Initial architectural temptation**
+
+Because capacity is reserved before Payment, a natural recovery suggestion after:
+
+`PaymentFailed`
+
+was:
+
+`ReleaseCapacity`
+
+**Problem identified**
+
+The challenge does not define what happens to reserved capacity after Payment failure.
+
+Hotspot H-08 explicitly leaves this unresolved.
+
+Possible business behaviors could include:
+
+- retaining the reservation;
+- releasing it immediately;
+- releasing it after timeout;
+- releasing it only after explicit cancellation.
+
+Selecting one would invent a business rule.
+
+**Candidate correction**
+
+The reviewed architecture therefore states only:
+
+`PaymentFailed`
+→ Booking cannot confirm.
+
+The consequence for an existing capacity reservation remains unresolved under H-08.
+
+No automatic `ReleaseCapacity` compensation is selected for Payment failure.
+
+This was an intentional rejection of an apparently reasonable but unsupported architecture decision.
+
+---
+
+### 3. Technical Retry and Business Payment Retry Were Kept Separate
+
+**AI-assisted failure analysis**
+
+Retry naturally appeared as a possible Payment recovery mechanism.
+
+**Problem identified**
+
+"Retry" can mean two materially different things:
+
+- retrying the same technical operation after infrastructure failure;
+- starting another business Payment attempt after a Payment has genuinely failed.
+
+The second behavior is not defined by the challenge.
+
+**Candidate correction**
+
+The architecture distinguishes:
+
+**Technical Payment Retry**
+
+Re-execution of the same settlement obligation because of a technical failure.
+
+**Business Payment Retry**
+
+A new business attempt following an authoritative `PaymentFailed` outcome.
+
+Whether Business Payment Retry is allowed remains hotspot H-10.
+
+The architecture therefore does not turn a technical retry policy into an unsupported business rule.
+
+---
+
+### 4. Capacity Concurrency Remained Inside Voyage & Capacity
+
+**AI-assisted analysis**
+
+The scenario where two Bookings compete for the last available capacity required an explicit concurrency strategy.
+
+**Candidate decision**
+
+The no-overbooking guarantee must be protected inside exactly one capacity-owning consistency boundary.
+
+The Process Manager does not solve this race.
+
+The required logical behavior is:
+
+two concurrent reservation attempts
+→ one capacity-owning Aggregate consistency decision
+→ at most one reservation commits
+→ the losing request is rejected
+
+Possible implementation mechanisms include:
+
+- optimistic concurrency;
+- pessimistic locking;
+- atomic conditional update.
+
+No concrete EF Core mechanism was selected during architecture design.
+
+**Candidate rationale**
+
+Concurrency protection is part of the Voyage & Capacity invariant, not workflow coordination.
+
+Moving it into the Process Manager would incorrectly separate the invariant from the state it protects.
+
+---
+
+### 5. Duplicate Payment Callback Was Treated as Idempotency, Not Compensation
+
+**AI-assisted failure analysis**
+
+Duplicate Payment callback delivery was one of the required challenge scenarios.
+
+**Candidate review**
+
+A duplicate callback does not represent a previous business action that needs to be compensated.
+
+Instead, repeated delivery must have no additional effective business consequence.
+
+The logical responsibilities were separated:
+
+- Payment & Settlement must not successfully settle the same obligation more than once;
+- Booking must not effectively confirm multiple times because the same Payment outcome is delivered again;
+- the Process Manager must not advance the same workflow step multiple times.
+
+**Candidate decision**
+
+This is an idempotency requirement across logical boundaries, not a compensation scenario.
+
+Concrete mechanisms such as:
+
+- Inbox;
+- callback-deduplication storage;
+- message identifiers;
+- broker delivery semantics;
+
+were intentionally deferred to the Reliability Strategy.
+
+---
+
+### 6. Shipment Failure Was Modelled as Forward Recovery
+
+**AI-assisted failure analysis**
+
+Shipment creation happens after Booking confirmation.
+
+A possible recovery model could have attempted to reverse Booking confirmation when Shipment creation failed.
+
+**Problem identified**
+
+Booking confirmation has already committed in a different Aggregate and Bounded Context.
+
+Under accepted assumption A-10:
+
+`ShipmentCreationFailed`
+
+does not automatically undo:
+
+`BookingConfirmed`
+
+**Candidate correction**
+
+The final design keeps Booking in the `Confirmed` state.
+
+The following automatic actions were rejected:
+
+- unconfirm Booking;
+- cancel Booking;
+- roll back the Booking transaction.
+
+Potential recovery categories may include:
+
+- retrying Shipment creation;
+- operational intervention;
+- another explicit recovery action.
+
+The exact recovery behavior remains hotspot H-11.
+
+This is therefore treated as **forward recovery**, not rollback.
+
+---
+
+### 7. Booking Cancellation Has a Justified Compensation
+
+**AI-assisted failure analysis**
+
+The challenge explicitly requires handling cancellation after capacity reservation.
+
+**Reviewed evidence**
+
+Accepted assumption A-08 states that unused reserved capacity is released when Booking is cancelled.
+
+**Candidate decision**
+
+This is one scenario where an explicit compensation is justified:
+
+`BookingCancelled`
+→ Process Manager requests `ReleaseCapacity`
+→ Voyage & Capacity performs the release
+
+The responsibilities remain separated:
+
+- Booking owns cancellation;
+- Process Manager coordinates the consequence;
+- Voyage & Capacity owns capacity release.
+
+No refund, Payment cancellation, cancellation fee, or credit restoration behavior was added because H-12 and H-13 remain unresolved.
+
+---
+
+### 8. Failure Scenarios Without Committed State Were Not Given Artificial Compensation
+
+**AI-assisted review**
+
+There was a risk of assigning compensation to every failure scenario merely to make the architecture appear complete.
+
+**Candidate correction**
+
+I explicitly rejected that approach.
+
+Examples:
+
+Expired Quotation before acceptance:
+
+`AcceptQuotation`
+→ rejected
+
+No downstream state was committed.
+
+Therefore:
+
+no compensation.
+
+Capacity unavailable:
+
+`ReserveCapacity`
+→ rejected
+
+No reservation was committed.
+
+Therefore:
+
+no compensation.
+
+A compensation exists only where an already committed business action genuinely requires another business action to offset its effect.
+
+---
+
+### 9. Guarantee Classification Was Corrected
+
+**Initial AI-generated classification**
+
+Some architectural guarantees were initially grouped together as if they had the same source strength.
+
+**Problem identified**
+
+The reviewed requirements distinguish between:
+
+- explicit requirements;
+- derived behavior;
+- candidate-approved assumptions.
+
+Treating them as equivalent would overstate certainty.
+
+**Candidate correction**
+
+The final architecture separates the guarantees.
+
+**Explicit / Required**
+
+Examples include:
+
+- two concurrent Bookings must not both reserve the last available capacity;
+- duplicate Payment callbacks must not produce duplicate effective Booking confirmation;
+- Shipment may only be created for a confirmed Booking.
+
+**Derived**
+
+`INV-05`
+
+Acceptance of an already expired Quotation is rejected.
+
+`INV-12`
+
+Available capacity must not become negative as a derived implication of the explicit no-overbooking requirement.
+
+**Assumption-dependent**
+
+`A-08`
+
+Booking cancellation releases unused reserved capacity.
+
+`A-10`
+
+Shipment creation failure does not automatically undo Booking confirmation.
+
+This classification prevents candidate assumptions or derived implications from being presented as explicit source requirements.
+
+---
+
+### 10. Agreement Revalidation Was Kept Conservative
+
+**AI-assisted wording reviewed**
+
+One version of the failure design could be interpreted as requiring Agreement validation before every Booking progression step.
+
+**Problem identified**
+
+Hotspot H-03 still leaves validation timing unresolved.
+
+**Candidate correction**
+
+The architecture now states conservatively:
+
+- Booking creation fails when creation-required Agreement eligibility fails;
+- a later step fails only when that step actually requires Agreement revalidation and that revalidation fails.
+
+The architecture does not claim that Agreement must be revalidated on every Booking transition.
+
+---
+
+### Consistency and Failure Handling Review Outcome
+
+AI was useful for systematically enumerating the required failure scenarios and possible recovery mechanisms.
+
+Candidate review changed several important conclusions:
+
+- compensation is a new business action, not rollback of another Aggregate transaction;
+- `PaymentFailed` does not automatically release capacity because H-08 remains unresolved;
+- Technical Payment Retry and Business Payment Retry remain different concepts;
+- capacity concurrency remains inside Voyage & Capacity;
+- duplicate Payment delivery is handled as idempotency rather than compensation;
+- Shipment creation failure uses forward recovery and does not automatically revert Booking confirmation;
+- Booking cancellation justifies `ReleaseCapacity` under A-08;
+- failures with no committed downstream state do not require artificial compensation;
+- guarantees are explicitly classified as required, derived, or assumption-dependent;
+- Agreement revalidation timing remains unresolved rather than being generalized.
+
+The final consistency model therefore preserves both Aggregate boundaries and business uncertainty instead of using technical recovery mechanisms to invent missing domain rules.

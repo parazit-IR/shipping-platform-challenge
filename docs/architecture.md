@@ -1813,7 +1813,539 @@ Section 6 does not resolve them.
 
 ## 7. Consistency and Failure Handling
 
-> **Placeholder — intentionally not designed yet.**
+This section defines the consistency model, failure semantics, and logical recovery boundaries for the required Booking fulfilment flow. It explains how the architecture handles committed business decisions across multiple Bounded Contexts without collapsing them into one transaction and without introducing technical messaging reliability design prematurely.
+
+### 7.1 Consistency Model
+
+The reviewed consistency principle remains:
+
+Each Aggregate protects its own strong-consistency boundary.
+
+The end-to-end fulfilment process:
+
+`AcceptQuotation -> ReserveCapacity -> Payment / Credit -> ConfirmBooking -> CreateShipment`
+
+is not one transaction. Each state-changing decision commits independently.
+
+The architecture distinguishes three ideas:
+
+1. Local strong consistency
+2. Cross-context process consistency
+3. Compensation
+
+**Local strong consistency** means one Aggregate protects its own invariants inside its own committed transaction. Examples include:
+
+- Quotation acceptance
+- Voyage capacity reservation
+- Payment lifecycle transition
+- Booking confirmation
+- Shipment creation
+
+**Cross-context process consistency** means the `BookingFulfilmentProcessManager` advances only from authoritative outcomes. It does not treat the entire fulfilment flow as one atomic unit; instead it coordinates a sequence of already-owned domain decisions.
+
+**Compensation** means a new business action that semantically offsets an already committed action. A compensation is not a database rollback of another Aggregate's committed transaction.
+
+This section does not introduce distributed transactions or two-phase commit.
+
+### 7.2 Failure Analysis Format
+
+Each failure scenario below is analyzed using the same structure:
+
+1. Failure
+2. Authority that detects or owns the decision
+3. State already committed before failure
+4. Required invariant
+5. Immediate process outcome
+6. Compensation, if justified
+7. What must not happen
+8. Remaining hotspot or assumption
+9. Recovery ownership at the logical level
+
+Not every failure has a compensation. Where business rules remain unresolved, no compensation is selected merely for completeness.
+
+### 7.3 Failure 1 — Agreement Inactive or Expired
+
+**Failure**
+
+The Agreement is inactive or expired.
+
+**Authority that detects / owns the decision**
+
+Commercial Relationship is authoritative for Agreement eligibility.
+
+**State already committed before failure**
+
+For Booking creation, no Booking Aggregate should be committed if required Agreement eligibility fails before creation. For later revalidation under A-05, a Booking may already exist, but the later commitment step must not proceed using invalid commercial evidence.
+
+**Required invariant**
+
+Booking cannot be created or progressed using failed required Agreement eligibility.
+
+**Immediate process outcome**
+
+- If required eligibility fails before Booking creation, Booking creation is rejected.
+- If later revalidation fails before a commitment step, the fulfilment workflow stops and does not continue using invalid Agreement evidence.
+
+**Compensation, if justified**
+
+No compensation can be selected here by default. If failure occurs before Booking creation, nothing downstream has committed. If failure occurs during later revalidation, the architecture must stop progression, but no automatic cancellation or replacement behavior is justified.
+
+**What must NOT happen**
+
+- no successful Booking creation if required eligibility failed first;
+- no continued fulfilment using invalid Agreement evidence;
+- no invented grace period, renewal, or replacement Agreement selection.
+
+**Remaining hotspot / assumption**
+
+- H-01 exact active or valid criteria
+- H-03 which validations happen at creation versus later
+- A-05 later revalidation may be required
+
+**Recovery ownership at the logical level**
+
+Commercial Relationship remains authoritative for the eligibility result. Process recovery at the fulfilment level is deferred until business rules for timing and subsequent action are clearer.
+
+### 7.4 Failure 2 — Quotation Expires Before Acceptance
+
+**Failure**
+
+The Quotation is expired before acceptance is attempted.
+
+**Authority that detects / owns the decision**
+
+Pricing & Quotation owns Quotation validity and acceptance.
+
+**State already committed before failure**
+
+No accepted Quotation should be committed for this attempt.
+
+**Required invariant**
+
+Under reviewed derived behavior INV-05, `AcceptQuotation` on an already expired Quotation is rejected.
+
+**Immediate process outcome**
+
+- Quotation does not become accepted.
+- Capacity is not reserved as a consequence of that failed acceptance.
+- The fulfilment Process Manager does not advance.
+
+**Compensation, if justified**
+
+No compensation is needed because no downstream transaction has occurred.
+
+**What must NOT happen**
+
+- no accepted Quotation state from an expired Quotation;
+- no capacity reservation triggered by failed acceptance;
+- no fulfilment progression;
+- no automatic re-quotation invented by architecture.
+
+**Remaining hotspot / assumption**
+
+- H-05 accepted Quotation validity after expiration
+- H-18 validity beyond expiration criteria
+
+**Recovery ownership at the logical level**
+
+Pricing & Quotation owns the rejection. Any later business recovery such as re-quotation remains a separate business decision not selected here.
+
+### 7.5 Failure 3 — Voyage Capacity Unavailable
+
+**Failure**
+
+Required Voyage capacity is unavailable.
+
+**Authority that detects / owns the decision**
+
+Voyage & Capacity owns availability and reservation.
+
+**State already committed before failure**
+
+The accepted Quotation may already exist. No capacity reservation should be committed for the failing attempt.
+
+**Required invariant**
+
+`ReserveCapacity` must either commit a valid reservation or reject without reducing available capacity.
+
+**Immediate process outcome**
+
+The authoritative outcome is:
+
+`CapacityReservationRejected`
+
+The process stops before payment and before Booking confirmation.
+
+**Compensation, if justified**
+
+No compensation is required because capacity was not reserved.
+
+**What must NOT happen**
+
+- no reduction of available capacity on rejected reservation;
+- no payment progression;
+- no Booking confirmation;
+- no Booking or Process Manager mutation of capacity directly.
+
+**Remaining hotspot / assumption**
+
+No additional hotspot is needed to explain the rejection itself, though H-07 remains relevant for reservation expiration in successful reservation scenarios.
+
+**Recovery ownership at the logical level**
+
+Voyage & Capacity owns the rejection decision. The Process Manager owns stopping the wider fulfilment flow.
+
+### 7.6 Failure 4 — Two Bookings Compete for Last Capacity
+
+**Failure**
+
+Two concurrent reservation attempts compete for the last available capacity.
+
+**Authority that detects / owns the decision**
+
+Voyage & Capacity, specifically the capacity-owning Aggregate transaction boundary.
+
+**State already committed before failure**
+
+At most one successful reservation may commit. The losing attempt must not commit a reservation.
+
+**Required invariant**
+
+`AvailableCapacity` must never become negative, and two concurrent requests for the last unit must not both succeed.
+
+**Immediate process outcome**
+
+Exactly one competing reservation commits. The losing request receives:
+
+`CapacityReservationRejected`
+
+or an equivalent authoritative failure result.
+
+**Compensation, if justified**
+
+No compensation is required for the losing request because no reservation committed for that attempt.
+
+**What must NOT happen**
+
+- two successful reservations for the last unit;
+- negative available capacity;
+- the Process Manager attempting to solve concurrency;
+- no-overbooking enforced outside the capacity-owning consistency boundary.
+
+**Remaining hotspot / assumption**
+
+No new hotspot is required. The architectural requirement is clear even though implementation mechanics remain open.
+
+**Recovery ownership at the logical level**
+
+Voyage & Capacity owns the atomic reservation decision. The Process Manager reacts to the authoritative result but does not participate in concurrency control.
+
+Logical implementation options such as optimistic concurrency, pessimistic locking, or atomic conditional update may all satisfy this requirement, but no concrete EF Core or persistence implementation is selected here.
+
+### 7.7 Failure 5 — Payment Fails
+
+**Failure**
+
+The settlement attempt fails.
+
+**Authority that detects / owns the decision**
+
+Payment & Settlement owns the Payment outcome.
+
+**State already committed before failure**
+
+An accepted Quotation may already exist, and capacity may already have been successfully reserved.
+
+**Required invariant**
+
+`PaymentFailed` prevents Booking confirmation.
+
+**Immediate process outcome**
+
+The authoritative outcome is:
+
+`PaymentFailed`
+
+Booking must not confirm.
+
+**Compensation, if justified**
+
+No definitive compensation can be selected because H-08 remains unresolved. The architecture therefore must document both:
+
+- known behavior: `PaymentFailed` prevents Booking confirmation;
+- unknown behavior: whether the existing `CapacityReservation` is retained, immediately released, released after timeout, or released after explicit cancellation.
+
+**What must NOT happen**
+
+- no Booking confirmation after `PaymentFailed`;
+- no silent decision that reserved capacity is automatically released;
+- no collapse of Technical Payment Retry and Business Payment Retry into one concept.
+
+**Remaining hotspot / assumption**
+
+- H-08 capacity after Payment failure
+- H-10 Business Payment Retry
+
+Technical retry and Business Payment Retry remain distinct:
+
+- Technical retry: same settlement obligation / technical execution
+- Business retry: new attempt after business failure
+
+**Recovery ownership at the logical level**
+
+Payment & Settlement owns the failure outcome. Capacity consequences remain unresolved at the business level, and any later process recovery depends on H-08 and H-10.
+
+### 7.8 Failure 6 — Duplicate Payment Callback
+
+**Failure**
+
+The same successful settlement outcome is delivered more than once.
+
+**Authority that detects / owns the decision**
+
+Responsibility is split across logical boundaries:
+
+- Payment & Settlement: the same settlement obligation must not become successfully settled twice.
+- Booking: the same successful Payment outcome must not cause Booking to transition to `Confirmed` multiple times.
+- Process coordination: the same authoritative outcome must not advance the fulfilment step twice.
+
+**State already committed before failure**
+
+A successful settlement may already be committed once; Booking may or may not already be `Confirmed`.
+
+**Required invariant**
+
+One successful settlement obligation must lead to at most one effective Booking confirmation.
+
+**Immediate process outcome**
+
+Duplicate delivery must not produce duplicate effective business advancement.
+
+**Compensation, if justified**
+
+No compensation is justified. This is an idempotency requirement at multiple logical boundaries, not a compensation scenario.
+
+**What must NOT happen**
+
+- repeated successful settlement of the same settlement obligation;
+- multiple effective Booking confirmations caused by duplicate delivery;
+- multiple fulfilment-step advances from the same authoritative outcome;
+- callback identity becoming mandatory Domain state.
+
+**Remaining hotspot / assumption**
+
+No new hotspot is required here, but technical reliability design is deferred to Section 8.
+
+**Recovery ownership at the logical level**
+
+Each logical boundary owns idempotent handling of its own state transition:
+
+- Payment & Settlement for settlement success uniqueness
+- Booking for confirmation uniqueness
+- Process Manager for process-step advancement uniqueness
+
+No Inbox table, callback table, Redis strategy, Kafka strategy, or deduplication schema is selected here.
+
+### 7.9 Failure 7 — Shipment Creation Fails After Booking Confirmation
+
+**Failure**
+
+Shipment creation fails after Booking confirmation has already committed.
+
+**Authority that detects / owns the decision**
+
+Shipment Execution owns Shipment creation validity and failure.
+
+**State already committed before failure**
+
+Booking confirmation transaction has already committed.
+
+**Required invariant**
+
+Under accepted assumption A-10, `ShipmentCreationFailed` does not automatically revert `BookingConfirmed`.
+
+**Immediate process outcome**
+
+Booking remains `Confirmed`.
+
+**Compensation, if justified**
+
+No automatic compensation is justified. Booking confirmation is an authoritative committed business fact, and Shipment creation is a later independent Aggregate decision.
+
+**What must NOT happen**
+
+- no automatic cancellation of Booking;
+- no automatic "unconfirming" of Booking;
+- no masquerading of Shipment failure as rollback of Booking confirmation.
+
+**Remaining hotspot / assumption**
+
+- A-10 Shipment failure does not undo confirmation
+- H-11 Shipment creation failure recovery
+
+**Recovery ownership at the logical level**
+
+Shipment recovery remains a later logical recovery concern. Possible recovery categories can be identified without selecting one:
+
+- retry Shipment creation
+- operational intervention
+- another explicit recovery action
+
+This is a forward-recovery scenario, not transaction rollback.
+
+### 7.10 Failure 8 — Booking Cancelled After Capacity Reservation
+
+**Failure**
+
+Booking is cancelled after capacity has already been reserved.
+
+**Authority that detects / owns the decision**
+
+Booking owns the cancellation decision. Voyage & Capacity owns the actual release of reserved capacity.
+
+**State already committed before failure**
+
+Booking exists, and capacity reservation may already have committed.
+
+**Required invariant**
+
+Under accepted assumption A-08, cancellation releases unused reserved capacity.
+
+**Immediate process outcome**
+
+The logical compensation is:
+
+`BookingCancelled -> request ReleaseCapacity`
+
+Voyage & Capacity remains authoritative for the actual release.
+
+**Compensation, if justified**
+
+Yes. `ReleaseCapacity` is justified as a compensating business action for previously reserved unused capacity.
+
+**What must NOT happen**
+
+- no rollback of the previous `ReserveCapacity` database transaction;
+- no Process Manager mutation of Voyage capacity directly;
+- no invented refund behavior;
+- no invented Payment cancellation behavior;
+- no invented cancellation fee rules;
+- no invented credit restoration behavior.
+
+**Remaining hotspot / assumption**
+
+- A-08 cancellation releases unused reserved capacity
+- H-12 cancellation states and consequences
+- H-13 refund and fee rules
+
+If Payment or credit has already occurred, those consequences remain unresolved unless directly supported by reviewed assumptions.
+
+**Recovery ownership at the logical level**
+
+Booking owns cancellation, the Process Manager may coordinate the compensation, and Voyage & Capacity owns the actual `ReleaseCapacity` transaction.
+
+### 7.11 Compensation Principles
+
+The architecture follows these explicit compensation principles:
+
+1. Never rollback another Aggregate's committed transaction.
+2. Use a compensating business action only when business semantics justify it.
+3. Compensation is owned by the domain that owns the affected state.
+4. The Process Manager coordinates compensation but does not perform the domain mutation.
+5. Not every failure has a compensation.
+
+Example:
+
+`BookingCancelled -> Process Manager requests ReleaseCapacity -> Voyage & Capacity performs ReleaseCapacity`
+
+Examples where no compensation is selected:
+
+- expired Quotation before acceptance: nothing downstream committed;
+- capacity unavailable: reservation never committed;
+- `PaymentFailed`: capacity consequence remains unresolved under H-08;
+- `ShipmentCreationFailed`: Booking is not rolled back under A-10.
+
+### 7.12 Process Manager Failure States
+
+At the logical level, the Process Manager may distinguish states such as:
+
+- progressing
+- waiting
+- stopped / failed
+- completed
+
+No detailed process-state machine is required here.
+
+The Process Manager must not be treated as the source of truth for:
+
+- Quotation acceptance
+- capacity reservation
+- Payment
+- Booking status
+- Shipment state
+
+Those remain authoritative in their owning contexts.
+
+The Process Manager may retain references to authoritative outcomes so the workflow can determine whether a step already occurred. Its persistence representation is intentionally not designed here.
+
+### 7.13 Failure Matrix
+
+| Failure | Authority | Already committed | Process result | Compensation | Open question |
+| --- | --- | --- | --- | --- | --- |
+| Inactive / expired Agreement | Commercial Relationship | None before Booking creation, or existing Booking before later revalidation | creation rejected or progression stopped | none selected | H-01, H-03 |
+| Quotation expired before acceptance | Pricing & Quotation | no accepted Quotation for this attempt | acceptance rejected; fulfilment does not advance | none | H-05, H-18 |
+| Capacity unavailable | Voyage & Capacity | accepted Quotation may already exist | `CapacityReservationRejected`; stop before payment/confirmation | none | no new hotspot required |
+| Concurrent last-capacity race | Voyage & Capacity | at most one reservation may commit | one success, one rejection | none for losing request | implementation mechanism deferred |
+| Payment failure | Payment & Settlement | accepted Quotation and possibly reserved capacity | `PaymentFailed`; no Booking confirmation | unresolved | H-08, H-10 |
+| Duplicate payment callback | Payment & Settlement, Booking, Process Manager | successful settlement may already exist; Booking may already be confirmed | no duplicate effective progression | none; idempotent handling required | technical design deferred to Section 8 |
+| Shipment creation failure after confirmation | Shipment Execution | `BookingConfirmed` already committed | Booking remains `Confirmed` | no rollback compensation | H-11, A-10 |
+| Booking cancellation after capacity reservation | Booking and Voyage & Capacity | Booking and reservation may already be committed | cancellation triggers capacity-release request | `ReleaseCapacity` justified under A-08 | H-12, H-13, A-08 |
+
+### 7.14 Consistency Guarantees
+
+The architecture must provide the following guarantees.
+
+**Explicit / Required Guarantees**
+
+- Booking cannot be created when creation-required Agreement eligibility fails, and cannot pass a later step that requires revalidated Agreement eligibility when that revalidation fails.
+- Two concurrent Bookings must not both reserve the last available capacity.
+- Booking cannot confirm when required Payment conditions have failed.
+- Duplicate Payment callback delivery must not cause duplicate effective Booking confirmation.
+- Shipment can only be created from confirmed Booking evidence.
+
+For Agreement eligibility, this is stated conservatively. It does not imply that Agreement must be revalidated on every Booking transition. H-03 remains unresolved.
+
+**Derived Guarantees**
+
+- Accepting an already expired Quotation is rejected under INV-05, which is derived expected behavior rather than an explicit source requirement.
+- Available capacity never becomes negative under INV-12, which is a derived implication of the explicit no-overbooking requirement.
+
+**Assumption-Dependent Guarantees**
+
+- Booking cancellation releases unused reserved capacity under A-08.
+- Shipment creation failure does not automatically undo Booking confirmation under A-10.
+
+A-08 and A-10 are candidate-approved assumptions, not explicit source requirements.
+
+### 7.15 Still Unresolved
+
+The following remain unresolved where applicable:
+
+- H-01 Agreement active / valid meaning
+- H-03 validation timing
+- H-05 accepted Quotation expiration semantics
+- H-07 Capacity Reservation expiration
+- H-08 capacity after Payment failure
+- H-09a arrangement selection
+- H-09b deferred payment
+- H-10 Business Payment Retry
+- H-11 Shipment recovery
+- H-12 cancellation states and consequences
+- H-13 refunds / fees
+- H-17 credit lifecycle
+- H-18 Quotation validity criteria
+
+Section 7 does not resolve business hotspots through architectural guesses.
 
 ---
 

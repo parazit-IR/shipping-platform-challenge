@@ -495,13 +495,497 @@ The system needs strong explicit domain boundaries, but does not yet need indepe
 
 ## 3. High-Level Architecture
 
-> **Placeholder — intentionally not designed yet.**
+This section defines the high-level logical architecture of the selected Modular Monolith. It translates the reviewed Bounded Contexts into internal module boundaries without yet deciding interaction style, persistence design, project structure, or deployment topology.
+
+### 3.1 Host
+
+The system is hosted as one application Host inside one deployable Modular Monolith.
+
+The Host is conceptually responsible for:
+
+- application startup;
+- composition root wiring;
+- HTTP hosting;
+- cross-cutting runtime configuration.
+
+The Host is not a business module and must not contain domain logic, application use-case logic, or cross-module business coordination rules. Its responsibility is technical composition and runtime bootstrapping only.
+
+Controllers, endpoints, transport contracts, and API surface are intentionally not designed yet. At this stage, the Host is only the entry point and wiring boundary around the business modules.
+
+### 3.2 Logical Architecture
+
+The reviewed Bounded Contexts suggest a strong initial module mapping. That mapping should not be accepted mechanically, but in this case each candidate module is justified because it owns distinct responsibilities, distinct information, and distinct consistency boundaries.
+
+The proposed logical structure is:
+
+- Commercial Relationship -> Commercial Module
+- Booking -> Booking Module
+- Pricing & Quotation -> Pricing Module
+- Voyage & Capacity -> Voyage Module
+- Payment & Settlement -> Payment Module
+- Shipment Execution -> Shipment Module
+
+This mapping is justified as follows:
+
+- Commercial is cohesive because Agreement eligibility, Customer commercial existence, and payment or credit commercial terms all belong to one commercial-authority boundary. Splitting Customer from Agreement would create weak modules with tight coupling and no clearer invariant ownership.
+- Booking is cohesive because Booking lifecycle, transportation request state, confirmation, cancellation, and `ContainerRequest` modelling belong to one commitment-focused lifecycle boundary.
+- Pricing is cohesive because quotation calculation, priced offer validity, expiration, and acceptance form one commercial-offer lifecycle with its own decision model.
+- Voyage is cohesive because Voyage data, capacity reservation, release behavior, and the no-overbooking invariant require one tightly controlled consistency boundary.
+- Payment is cohesive because settlement obligation, payment lifecycle, and payment business outcome form one safety-critical settlement boundary.
+- Shipment is cohesive because Shipment creation and operational progression form a downstream execution lifecycle that should not be merged into Booking merely because it references `BookingId`.
+
+This is not a "one noun equals one module" design. The proposed modules are justified because each one aligns domain ownership, lifecycle, and invariant ownership in a way that improves dependency control and preserves future extraction options. None of the candidate modules should be split further based only on terminology.
+
+The high-level shape is therefore:
+
+```text
+Shipping Platform
+
+Host
+
+Business Modules:
+- Commercial
+- Booking
+- Pricing
+- Voyage
+- Payment
+- Shipment
+```
+
+Each business module conceptually contains:
+
+- Domain
+- Application
+- Infrastructure
+
+This is Lightweight Hexagonal Architecture applied inside each module. It is intentionally minimal: only the layers needed to protect domain logic, coordinate use cases, and isolate infrastructure concerns are introduced.
+
+### 3.3 Dependency Direction
+
+Inside each module, dependency direction follows this rule:
+
+```text
+Infrastructure
+    -> Application
+    -> Domain
+```
+
+Driving adapters invoke Application use cases. Application coordinates the use case, enforces application-level flow, and may define outbound Ports when it needs information or actions from infrastructure or another module contract. Infrastructure implements those Ports and contains technology-specific concerns.
+
+Domain remains at the center of the module and must not depend on:
+
+- ASP.NET Core;
+- EF Core;
+- PostgreSQL;
+- messaging;
+- external SDKs.
+
+This is a dependency rule, not yet a .NET project-structure decision. It does not require one project per layer or one assembly per layer. The current decision is only about allowed dependency direction and domain protection, not about physical code packaging.
+
+### 3.4 High-Level Logical Diagram
+
+```mermaid
+flowchart TB
+    subgraph Monolith["Shipping Platform - One Deployable Modular Monolith"]
+        Host["ASP.NET Core Host<br/>Startup / Composition Root / HTTP Hosting / Runtime Configuration"]
+
+        EntryNote["Module entry boundaries<br/>Driving adapters / entry points"]
+
+        subgraph Commercial["Commercial Module"]
+            CommercialEntry["Module Entry Boundary"]
+            CommercialDomain["Domain"]
+            CommercialApplication["Application"]
+            CommercialInfrastructure["Infrastructure"]
+        end
+
+        subgraph Booking["Booking Module"]
+            BookingEntry["Module Entry Boundary"]
+            BookingDomain["Domain"]
+            BookingApplication["Application"]
+            BookingInfrastructure["Infrastructure"]
+        end
+
+        subgraph Pricing["Pricing Module"]
+            PricingEntry["Module Entry Boundary"]
+            PricingDomain["Domain"]
+            PricingApplication["Application"]
+            PricingInfrastructure["Infrastructure"]
+        end
+
+        subgraph Voyage["Voyage Module"]
+            VoyageEntry["Module Entry Boundary"]
+            VoyageDomain["Domain"]
+            VoyageApplication["Application"]
+            VoyageInfrastructure["Infrastructure"]
+        end
+
+        subgraph Payment["Payment Module"]
+            PaymentEntry["Module Entry Boundary"]
+            PaymentDomain["Domain"]
+            PaymentApplication["Application"]
+            PaymentInfrastructure["Infrastructure"]
+        end
+
+        subgraph Shipment["Shipment Module"]
+            ShipmentEntry["Module Entry Boundary"]
+            ShipmentDomain["Domain"]
+            ShipmentApplication["Application"]
+            ShipmentInfrastructure["Infrastructure"]
+        end
+
+        Host --- EntryNote
+        EntryNote --> CommercialEntry
+        EntryNote --> BookingEntry
+        EntryNote --> PricingEntry
+        EntryNote --> VoyageEntry
+        EntryNote --> PaymentEntry
+        EntryNote --> ShipmentEntry
+
+        CommercialEntry --> CommercialApplication
+        CommercialInfrastructure --> CommercialApplication --> CommercialDomain
+        BookingEntry --> BookingApplication
+        BookingInfrastructure --> BookingApplication --> BookingDomain
+        PricingEntry --> PricingApplication
+        PricingInfrastructure --> PricingApplication --> PricingDomain
+        VoyageEntry --> VoyageApplication
+        VoyageInfrastructure --> VoyageApplication --> VoyageDomain
+        PaymentEntry --> PaymentApplication
+        PaymentInfrastructure --> PaymentApplication --> PaymentDomain
+        ShipmentEntry --> ShipmentApplication
+        ShipmentInfrastructure --> ShipmentApplication --> ShipmentDomain
+    end
+```
+
+The diagram intentionally shows one deployable application with explicit internal boundaries. The Host is shown as the technical runtime and composition boundary only, connecting conceptually to module entry boundaries rather than visually orchestrating business workflow across module Application layers. The modules are not shown as separate services, and no database or messaging topology is introduced at this stage.
 
 ---
 
 ## 4. Module Boundaries
 
-> **Placeholder — intentionally not designed yet.**
+This section defines the proposed internal module boundaries for the Modular Monolith. These are logical business modules, not yet decisions about assemblies, projects, schemas, APIs, or service boundaries.
+
+### 4.1 Proposed Modules
+
+The proposed module set is:
+
+- Commercial
+- Booking
+- Pricing
+- Voyage
+- Payment
+- Shipment
+
+This mapping is accepted because each module owns a coherent domain model, a meaningful lifecycle or decision boundary, and a distinct set of invariants or business information. The modules also create disciplined dependency control and preserve the option of later extraction if operational evidence appears.
+
+### 4.2 Commercial Module
+
+**Business responsibility**
+
+Commercial owns Customer existence for commercial purposes, Agreement terms, Agreement eligibility, and payment or credit commercial terms.
+
+**Domain model owned**
+
+Commercial owns the Commercial Relationship model, including the Agreement decision model and the Customer identity or existence concept as currently understood in scope.
+
+**Aggregates / decision models owned**
+
+- Agreement as a candidate Aggregate Root or domain decision model
+- Customer commercial existence concept
+
+Agreement is not promoted here to a definite Aggregate Root because the reviewed domain design did not establish that boundary conclusively.
+
+**Information owned**
+
+- Customer existence for commercial purposes
+- Agreement terms
+- Agreement validity and eligibility rules
+- allowed routes, container restrictions, discounts, payment terms, and credit-related commercial terms
+
+**Information referenced from other modules**
+
+- Booking-request facts needed to evaluate Agreement eligibility
+
+**What other modules must not access directly**
+
+Other modules must not access or mutate Agreement internals, Commercial persistence state, or Customer commercial data structures directly.
+
+**Candidate public contracts**
+
+- Agreement eligibility result
+- required commercial terms snapshot where genuinely needed
+- commercial payment / credit terms result where supported by the Agreement model
+
+**Why this is a useful module boundary**
+
+This is a useful boundary because commercial-policy decisions are cohesive, have distinct language, and are authoritative for eligibility rules that Booking depends on but does not own. Keeping them separate prevents Booking or Payment from embedding Agreement logic.
+
+**Possible future extraction reason**
+
+Commercial could later justify extraction if Agreement policy becomes independently managed, requires separate release cadence, or serves multiple applications with distinct commercial-rule workloads.
+
+### 4.3 Booking Module
+
+**Business responsibility**
+
+Booking owns the Booking lifecycle, transportation request state, `ContainerRequest` modelling, confirmation, and cancellation.
+
+**Domain model owned**
+
+Booking owns the Booking commitment model and its local lifecycle state.
+
+**Aggregates / decision models owned**
+
+- Booking Aggregate Root
+- `ContainerRequest` as provisional Value Objects inside Booking
+
+**Information owned**
+
+- Booking identity
+- Booking lifecycle state
+- Origin and Destination as Booking understands them
+- requested Voyage reference
+- `ContainerRequest` data
+- Quotation association
+- confirmation and cancellation state
+
+**Information referenced from other modules**
+
+- `CustomerId`
+- `AgreementId`
+- `QuotationId`
+- `VoyageId`
+- authoritative outcomes about Agreement eligibility, Quotation validity, capacity, payment, deferred payment, or credit satisfaction
+
+**What other modules must not access directly**
+
+Other modules must not access Booking internal state transitions, mutate Booking persistence data directly, or treat Booking as the owner of Agreement, Quotation, Voyage capacity, Payment lifecycle, or Shipment lifecycle.
+
+**Candidate public contracts**
+
+- Booking creation capability
+- Booking confirmation outcome
+- confirmed-booking evidence
+- Booking cancellation capability
+
+**Why this is a useful module boundary**
+
+This is a useful boundary because Booking is the central commercial commitment lifecycle, but it is not the owner of all upstream and downstream business decisions it depends on. Keeping Booking separate preserves that distinction and prevents it from becoming an oversized transactional model.
+
+**Possible future extraction reason**
+
+Booking could later justify extraction if it becomes the dominant scaling hotspot, requires separate release cadence, or is owned by a dedicated team responsible for commitment lifecycle behavior.
+
+### 4.4 Pricing Module
+
+**Business responsibility**
+
+Pricing owns quotation calculation, priced commercial offer creation, quotation validity, expiration, and acceptance.
+
+**Domain model owned**
+
+Pricing owns the Pricing & Quotation model.
+
+**Aggregates / decision models owned**
+
+- Quotation as recommended Aggregate Root
+
+**Information owned**
+
+- Quotation identity
+- price and currency
+- price breakdown
+- expiration and validity state
+- acceptance state
+
+**Information referenced from other modules**
+
+- Customer, Agreement, route, Voyage, and container-demand inputs used for pricing decisions
+
+**What other modules must not access directly**
+
+Other modules must not mutate Quotation state directly, bypass validity rules, or access Pricing persistence structures as shared data.
+
+**Candidate public contracts**
+
+- Quotation calculation result
+- Quotation validity result
+- Quotation acceptance outcome
+
+**Why this is a useful module boundary**
+
+This is a useful boundary because pricing behavior is cohesive around commercial offer generation and validity rules. It has a clear lifecycle and different decision logic from Booking or Commercial, even though it consumes data from them.
+
+**Possible future extraction reason**
+
+Pricing could later justify extraction if quote calculation becomes computationally distinct, needs separate scaling, or follows an independent release cadence driven by pricing-rule changes.
+
+### 4.5 Voyage Module
+
+**Business responsibility**
+
+Voyage owns Voyage information, capacity, capacity reservations, release behavior, and the no-overbooking invariant.
+
+**Domain model owned**
+
+Voyage owns the Voyage & Capacity model.
+
+**Aggregates / decision models owned**
+
+- Voyage as the current provisional Aggregate Root
+- `CapacityReservation` as candidate child Entity
+
+No separate `VoyageCapacity` Aggregate is introduced because current evidence does not require it.
+
+**Information owned**
+
+- Voyage identity and schedule information
+- total and available capacity
+- reservation and release state
+- capacity-related business decisions
+
+**Information referenced from other modules**
+
+- `BookingId`
+- capacity demand facts needed to reserve or release capacity
+
+**What other modules must not access directly**
+
+Other modules must not modify available capacity directly, create shared capacity entities, or bypass the no-overbooking consistency boundary.
+
+**Candidate public contracts**
+
+- Capacity reservation result
+- Capacity release result
+- capacity availability decision where genuinely needed
+
+**Why this is a useful module boundary**
+
+This is a useful boundary because the no-overbooking invariant requires strong local consistency under one authority. Separating Voyage protects that invariant from being diluted across Booking or Shipment logic.
+
+**Possible future extraction reason**
+
+Voyage could later justify extraction if reservation traffic needs distinct scaling, if operational fault isolation becomes necessary, or if schedule and capacity management acquire a separate operational lifecycle.
+
+### 4.6 Payment Module
+
+**Business responsibility**
+
+Payment owns the settlement obligation, Payment lifecycle, and payment business outcome.
+
+**Domain model owned**
+
+Payment owns the Payment & Settlement model.
+
+**Aggregates / decision models owned**
+
+- Payment as candidate Aggregate Root
+
+Technical duplicate-message detection is not part of the Domain Model definition here.
+
+**Information owned**
+
+- settlement obligation identity
+- payment lifecycle state
+- payment result and business outcome
+- protection against repeated successful settlement of the same obligation
+
+**Information referenced from other modules**
+
+- `BookingId`
+- settlement inputs and any authorized commercial payment terms required to process the obligation
+
+**What other modules must not access directly**
+
+Other modules must not mutate Payment lifecycle state directly, embed settlement rules inside their own models, or depend on technical callback-detection mechanisms as if they were domain concepts.
+
+**Candidate public contracts**
+
+- settlement outcome
+- payment initiation capability where required by a use case
+
+**Why this is a useful module boundary**
+
+This is a useful boundary because payment outcome and settlement safety form a distinct lifecycle with failure modes and invariants that are separate from Booking confirmation. Keeping it isolated avoids leaking payment semantics into Booking or Commercial models.
+
+**Possible future extraction reason**
+
+Payment could later justify extraction if external provider integration, compliance constraints, scaling profile, or fault-isolation requirements become materially different from the rest of the application.
+
+### 4.7 Shipment Module
+
+**Business responsibility**
+
+Shipment owns Shipment creation and Shipment operational lifecycle progression.
+
+**Domain model owned**
+
+Shipment owns the Shipment Execution model.
+
+**Aggregates / decision models owned**
+
+- Shipment as candidate Aggregate Root
+
+Physical Container allocation remains deferred and is not pulled into this module yet.
+
+**Information owned**
+
+- Shipment identity
+- Shipment operational lifecycle state
+- Shipment creation and progression data
+
+**Information referenced from other modules**
+
+- `BookingId`
+- authoritative evidence that a Booking is confirmed
+
+**What other modules must not access directly**
+
+Other modules must not mutate Shipment lifecycle state directly, allocate Physical Containers through Shipment assumptions, or embed Shipment progression logic inside Booking.
+
+**Candidate public contracts**
+
+- Shipment creation outcome
+- Shipment progression capability
+
+**Why this is a useful module boundary**
+
+This is a useful boundary because Shipment is a downstream operational lifecycle that should remain distinct from commercial commitment and payment concerns. It depends on confirmed Booking evidence, but it owns its own execution model.
+
+**Possible future extraction reason**
+
+Shipment could later justify extraction if operational workflows require separate scaling, separate team ownership, or materially different SLA and runtime characteristics from commercial workflows.
+
+### 4.8 Module Isolation Rules
+
+The following rules apply across all modules:
+
+1. A module owns its Domain Model.
+2. Another module may not reference internal Domain types.
+3. Another module may not directly access or mutate its persistence model.
+4. No shared ORM entities across modules.
+5. Cross-module references use IDs or contract data.
+6. Module collaboration happens through explicit contracts.
+7. Aggregate transactions remain inside the owning module.
+8. Shared terminology does not imply shared Domain objects.
+9. Shared technical primitives should be minimal.
+10. Future Microservice extraction is an option, not a target.
+
+These rules are the main enforcement mechanism for keeping the Modular Monolith aligned with DDD boundaries. If the rules hold, the modules remain meaningful internal boundaries rather than becoming namespaces around a shared model.
+
+### 4.9 Cross-Module Contracts at This Stage
+
+Cross-module contracts are defined only conceptually at this stage. The current architecture intentionally does not decide whether collaboration is synchronous or asynchronous, in-process or remote, request-response or event-driven.
+
+The current conceptual contract surface includes:
+
+- Commercial may expose Agreement eligibility results and required commercial terms snapshots where genuinely needed.
+- Pricing may expose Quotation calculation results, Quotation validity results, and Quotation acceptance outcomes.
+- Voyage may expose Capacity reservation results and Capacity release results.
+- Payment may expose settlement outcomes.
+- Booking may expose Booking confirmation outcomes and confirmed-booking evidence.
+- Shipment may expose Shipment creation outcomes.
+
+These are boundary contracts, not transport decisions. Their purpose is to make module collaboration explicit while deferring interaction design to later sections.
 
 ---
 

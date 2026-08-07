@@ -2351,7 +2351,707 @@ Section 7 does not resolve business hotspots through architectural guesses.
 
 ## 8. Reliability Strategy
 
-> **Placeholder — intentionally not designed yet.**
+This section defines the technical reliability strategy for the already-reviewed Modular Monolith and the approved `BookingFulfilmentProcessManager` workflow. It addresses at-least-once delivery, idempotent consumers, Outbox, retries, failed-message handling, correlation, versioning, and duplicate Payment callbacks without introducing distributed infrastructure unless it is justified.
+
+### 8.1 Reliability Goal
+
+The current architectural situation is:
+
+- the system is a Modular Monolith;
+- each Aggregate transaction commits independently;
+- cross-module workflow coordination is performed by `BookingFulfilmentProcessManager`.
+
+The reliability problem is therefore not:
+
+"How do we make the entire Booking workflow one transaction?"
+
+The problem is:
+
+"How do we reliably continue a multi-transaction business process after individual authoritative decisions have committed?"
+
+The required reliability properties are:
+
+- committed business state must not be lost because process continuation fails;
+- duplicate delivery must not create duplicate business effects;
+- transient technical failures may be retried safely;
+- business failures must not be converted into technical retries;
+- process progress must be recoverable after application restart;
+- downstream processing must remain traceable.
+
+This section does not introduce distributed transactions or two-phase commit.
+
+### 8.2 Delivery Semantics
+
+The selected delivery semantic for durable asynchronous messages and outcomes is:
+
+At-least-once delivery.
+
+End-to-end exactly-once delivery is explicitly rejected.
+
+A message may therefore be delivered more than once. Correctness is achieved through:
+
+- at-least-once delivery;
+- idempotent processing;
+- local atomic transactions.
+
+The business result may be described as:
+
+effectively-once business effects
+
+but not:
+
+exactly-once message delivery.
+
+That distinction matters. The architecture does not promise that a durable message is physically delivered once; it promises that repeated delivery does not create repeated effective business side effects.
+
+### 8.3 Transactional Outbox
+
+The selected strategy for reliable continuation after a committed Aggregate decision is the Transactional Outbox pattern wherever a committed local decision must reliably cause later cross-module or asynchronous processing.
+
+The critical rule is:
+
+Aggregate state change
++
+Outbox record
+
+must be committed in the same local database transaction.
+
+Conceptually:
+
+```text
+BEGIN LOCAL TRANSACTION
+
+    mutate Aggregate
+
+    persist Aggregate
+
+    persist Outbox message
+
+COMMIT
+
+Later:
+
+Outbox Dispatcher
+    -> delivers message
+    -> marks / records successful dispatch
+```
+
+This prevents the dual-write failure in which Aggregate state commits but the process crashes before the corresponding message is delivered.
+
+For the current Modular Monolith, the Outbox may be consumed by a durable background dispatcher and delivered to an in-process module handler. Future evolution may replace that delivery adapter with a message broker without changing Domain ownership.
+
+Not every Domain Event must become an Integration Event. Only events that need to cross a module boundary or reliably continue an asynchronous process require durable delivery.
+
+### 8.4 Domain Events vs Integration Events
+
+This architecture explicitly distinguishes Domain Events, Integration Events, and durable internal process or application continuation messages.
+
+**Domain Event**
+
+- belongs to the owning Domain Model;
+- expresses something that happened inside that domain;
+- may remain internal to the module.
+
+**Integration Event**
+
+- is a stable cross-module contract;
+- carries only information required across the boundary;
+- must not expose internal Aggregate objects;
+- may be persisted in the Outbox for reliable delivery.
+
+**Durable internal process / application continuation message**
+
+- may remain inside the owning module;
+- is used when process continuation must survive a crash after commit;
+- is not automatically an Integration Event merely because it is durable.
+
+They are not equivalent by default. A Domain Event may cause the Application layer to produce an Integration Event when cross-module communication is justified. A Transactional Outbox may therefore persist more than one kind of durable application message: a stable cross-module Integration Event, or a durable internal continuation message used to resume in-module process coordination safely after restart.
+
+The full Event Catalog is not designed in this section.
+
+### 8.5 Hybrid Interaction Model
+
+The selected logical sync/async strategy is intentionally hybrid.
+
+Synchronous in-process module contracts are preferred when:
+
+- the caller needs an immediate authoritative decision;
+- the operation is local to the same Modular Monolith;
+- asynchronous delivery provides no reliability or business benefit.
+
+Durable asynchronous continuation is justified when:
+
+- the originating transaction has already committed;
+- later work must survive process crashes;
+- the outcome may naturally arrive later;
+- repeated delivery must be tolerated.
+
+Using the reviewed Booking flow:
+
+**Quotation Acceptance**
+
+Customer acceptance may execute synchronously in Pricing & Quotation. The Quotation transaction commits acceptance. If fulfilment continuation must survive a crash after acceptance, an Integration Event representing the authoritative `QuotationAccepted` outcome may be recorded in the Outbox in that same local transaction. The Process Manager then consumes the durable outcome. No network call is implied by this architectural choice.
+
+**Capacity Reservation**
+
+Once the Process Manager is advancing the workflow, `ReserveCapacity` may use a synchronous in-process Voyage module contract because an immediate authoritative reservation result is required. Voyage remains responsible for the atomic capacity decision.
+
+However, repeated invocation caused by retry or Process Manager recovery must not reserve capacity twice for the same workflow operation. A stable operation or message identity is required for technical idempotency. This does not invent a new business invariant such as "one Booking may only ever have one reservation."
+
+**Payment**
+
+Payment initiation may be requested synchronously. Final settlement outcome may arrive asynchronously from the external Payment provider.
+
+Conceptually:
+
+`Initiate settlement -> possibly pending -> external provider callback / result -> PaymentSucceeded or PaymentFailed`
+
+The Payment outcome should be made durably available to fulfilment coordination after the local Payment transaction commits.
+
+**Booking Confirmation**
+
+Once required authoritative evidence exists, `ConfirmBooking` may be an in-process module call. Booking alone owns the confirmation transaction. If confirmation succeeds and later Shipment creation must survive process failure, the Booking transaction should persist:
+
+- committed `BookingConfirmed` state; and
+- a durable Outbox continuation record where required.
+
+The `BookingFulfilmentProcessManager` can then resume and invoke the explicit Shipment module capability. If an event is exposed across the Booking -> Shipment boundary, that cross-module contract may be an Integration Event. The durable continuation record used to resume the in-module Process Manager is not automatically an Integration Event.
+
+**Shipment Creation**
+
+Post-confirmation progression should be recoverable after Booking has already committed. The Process Manager may consume the durable `BookingConfirmed` outcome and request Shipment creation. Shipment creation remains its own local transaction.
+
+Repeated delivery or retry must not accidentally create duplicate effective Shipment creation for the same workflow operation. Technical operation identity should be used where necessary. H-16 is not resolved here as a business rule for idempotency purposes.
+
+**Cancellation Compensation**
+
+Under A-08:
+
+`BookingCancelled -> Process Manager -> ReleaseCapacity`
+
+Because Booking cancellation and capacity release are separate committed transactions, the compensation request must survive application failure. A durable `BookingCancelled` outcome through the Outbox is therefore justified. `ReleaseCapacity` processing must tolerate duplicate delivery.
+
+### 8.6 Process Manager Durability
+
+Section 6 selected `BookingFulfilmentProcessManager`. Its workflow progress must now be treated as durably recoverable.
+
+A purely in-memory Process Manager is insufficient because the process may span:
+
+- several independent transactions;
+- external Payment completion;
+- application restarts;
+- duplicate message delivery.
+
+The selected strategy is:
+
+Durable Process Manager progress.
+
+The Process Manager may persist minimal coordination information such as:
+
+- `ProcessInstanceId`
+- `BookingId`
+- current or last completed process step
+- references to authoritative outcomes
+- waiting / stopped / completed status
+- correlation information
+
+It must not duplicate authoritative domain state. In particular it must not store its own authoritative copy of:
+
+- Payment status
+- available capacity
+- Quotation validity
+- Booking status
+- Shipment lifecycle
+
+It stores coordination and checkpoint information only.
+
+An important crash scenario is:
+
+capacity reservation commits successfully
+but
+the application crashes before the Process Manager records progression.
+
+After recovery, the same logical step may be attempted again. Therefore the downstream operation must be idempotent using the same stable operation identity.
+
+This is not solved by extending one transaction across Process Manager and Voyage.
+
+### 8.7 Idempotency Model
+
+Idempotency is defined at three levels.
+
+#### 1. Domain Idempotency
+
+The owning Aggregate prevents invalid repeated state transitions.
+
+Examples:
+
+- an already `Succeeded` Payment must not become successfully settled again;
+- an already `Confirmed` Booking must not be effectively confirmed again.
+
+External message identifiers are not required inside Domain Models unless they are genuine domain concepts.
+
+#### 2. Consumer / Message Idempotency
+
+A durable message may be delivered multiple times. A consumer may therefore record:
+
+`MessageId + Consumer identity`
+
+or an equivalent technical deduplication key.
+
+The deduplication decision and the local state change should be atomic when needed.
+
+The technical deduplication key itself must also have a concurrency-safe uniqueness guarantee at the consumer boundary. Two concurrent deliveries of the same message must not both pass "not already processed" and both acquire processing ownership.
+
+Architectural requirement:
+
+same consumer
++
+same technical delivery identity
+-> at most one processing owner
+
+The exact persistence implementation is deferred. The important point is the guarantee, not the mechanism.
+
+Conceptually:
+
+```text
+BEGIN LOCAL TRANSACTION
+
+    check / record message processing identity
+    perform local Application / Aggregate operation
+    persist local state
+    persist resulting Outbox message if required
+
+COMMIT
+```
+
+The concrete table schema is intentionally not designed here.
+
+#### 3. Operation Idempotency
+
+When a Process Manager retries an explicit module capability after an unknown technical outcome, it must reuse the same stable operation identifier.
+
+Examples may include:
+
+- `ProcessInstanceId + workflow step identity`
+- another stable `OperationId`
+
+This prevents a technical retry from accidentally creating a second business side effect.
+
+The technical `OperationId` is not turned into a Domain concept unless business meaning justifies it.
+
+### 8.8 Payment Callback Reliability
+
+Duplicate Payment callback delivery is a required challenge scenario and is handled explicitly.
+
+For:
+
+`External provider -> duplicate callback delivery`
+
+the Payment integration adapter must:
+
+1. authenticate or validate the provider callback as appropriate;
+2. identify the delivery or provider operation using a stable technical key;
+3. process duplicate delivery idempotently;
+4. invoke Payment state transition only when it has not already been effectively processed;
+5. atomically persist the resulting Payment state and any Outbox event that must continue the workflow.
+
+Provider callback identity is not made part of the Payment Domain Model unless there is a business reason.
+
+For a duplicate-prone external Payment callback, the following technical effects must be committed atomically where required:
+
+- processed callback, Inbox, or deduplication identity;
+- Payment Aggregate state transition;
+- resulting Outbox message such as `PaymentSucceeded`.
+
+Conceptually:
+
+```text
+BEGIN LOCAL TRANSACTION
+
+    check technical callback / delivery identity
+
+    if already processed:
+        return idempotent no-op
+
+    record processed identity
+
+    perform Payment Aggregate transition
+
+    persist Payment
+
+    persist resulting Outbox message
+
+COMMIT
+```
+
+The processed callback identity remains Infrastructure or Application technical state. It does not become part of the Payment Domain Model unless it has genuine business meaning.
+
+The technical callback or message deduplication identity must also be protected by a concurrency-safe atomic uniqueness guarantee at the consumer boundary. Two concurrent deliveries of the same callback must not both pass the "not already processed" check and both acquire processing ownership.
+
+The exact persistence implementation remains deferred. The required guarantee is:
+
+same consumer
++
+same technical delivery identity
+-> at most one processing owner
+
+This prevents split outcomes such as:
+
+- Payment state commits but deduplication marker does not commit;
+- deduplication marker commits but Payment state does not commit.
+
+A duplicate callback should produce a successful no-op or equivalent idempotent technical response rather than another business transition.
+
+`PaymentSucceeded` may later be delivered more than once to the Process Manager. That consumer must also be idempotent.
+
+Protection therefore exists at multiple boundaries:
+
+- provider callback -> Payment integration boundary
+- `PaymentSucceeded` delivery -> Process Manager
+- `ConfirmBooking` request -> Booking boundary
+
+This layered idempotency prevents one duplicated external callback from becoming multiple Booking confirmations.
+
+### 8.9 Outbox and Inbox / Deduplication
+
+The selected production-side strategy is:
+
+Transactional Outbox.
+
+For consumption, an Inbox or processed-message pattern is used only where at-least-once delivery or duplicate external delivery makes it necessary.
+
+An Inbox is not required for every synchronous in-process call.
+
+A consumer-side durable deduplication record is justified for:
+
+- durable asynchronous Integration Events;
+- duplicate-prone provider callbacks;
+- workflow steps where replay could create duplicate side effects.
+
+Outbox and Inbox solve different problems:
+
+- Outbox: "Did the committed producer state reliably produce the message?"
+- Inbox / deduplication: "Has this consumer already applied this message?"
+
+They must not be merged conceptually.
+
+### 8.10 Retry Policy
+
+Retry is selected only for technical transient failures.
+
+Examples include:
+
+- temporary database connectivity failure;
+- temporary external Payment provider unavailability;
+- transient timeout;
+- temporary dispatcher delivery failure.
+
+The strategy is:
+
+- bounded retries;
+- backoff;
+- jitter where appropriate.
+
+Exact retry counts and durations are intentionally not fixed here.
+
+Authoritative business rejection is not a technical retry candidate.
+
+Examples that are not technical retry candidates:
+
+- `AgreementIneligible`
+- `QuotationExpired`
+- `CapacityReservationRejected`
+- `PaymentFailed` as a business outcome
+- `CreditRejected`
+- invalid Booking transition
+
+This section therefore distinguishes technical retry from business recovery.
+
+H-10 remains preserved: Business Payment Retry after `PaymentFailed` is unresolved.
+
+### 8.11 Unknown Outcome Problem
+
+A technical timeout after calling an operation may leave the caller unsure whether the operation committed.
+
+Example:
+
+`Process Manager -> ReserveCapacity`
+
+timeout occurs.
+
+The caller cannot safely assume the reservation failed.
+
+The selected strategy is:
+
+- reuse the same `OperationId`;
+- safely retry or query the authoritative outcome where appropriate;
+- rely on the target boundary's idempotency.
+
+The caller must not create a second reservation using a new operation identity.
+
+The same principle applies to external Payment initiation where the provider supports idempotency keys.
+
+### 8.12 DLQ / Failed Message Handling
+
+The challenge requires DLQ strategy to be addressed, but the current Modular Monolith does not introduce Kafka or RabbitMQ solely for that purpose.
+
+The selected strategy is a durable failed-message or quarantine mechanism for messages that repeatedly fail technical processing.
+
+Conceptually:
+
+`Outbox / durable message -> bounded technical retries -> repeated failure -> Failed Message / Quarantine state -> operational visibility / intervention`
+
+If a broker is introduced later, this role may be implemented by a traditional DLQ.
+
+This failed-message or quarantine storage is for technical processing failure. It is not for normal business outcomes such as:
+
+- `PaymentFailed`
+- `CapacityReservationRejected`
+- `AgreementIneligible`
+
+A business rejection is a valid processed result, not a poisoned message.
+
+### 8.13 Correlation and Causation
+
+The architecture requires technical message metadata including at minimum:
+
+- `MessageId`
+- `CorrelationId`
+- `CausationId`
+- `OccurredAt`
+- `MessageType` / `EventName`
+- `Version`
+- `Producer` / `Source`
+
+Business identifiers such as:
+
+- `BookingId`
+- `PaymentId`
+- `QuotationId`
+
+remain payload or contract references where needed.
+
+Definitions:
+
+- `MessageId` = identity of one durable message
+- `CorrelationId` = identity used to trace the wider business or process flow
+- `CausationId` = `MessageId` of the message or operation that directly caused this one
+
+`BookingId` is not used as the only `CorrelationId` by definition. One Booking may participate in more than one process or operation.
+
+Correlation should be generated or propagated across:
+
+`HTTP request -> module invocation -> Outbox -> Process Manager -> downstream module -> resulting message`
+
+### 8.14 Event Versioning
+
+This section distinguishes two versioning concerns.
+
+**1. Integration Event versioning**
+
+Integration Events are stable cross-module contracts and must be versioned deliberately.
+
+The preferred strategy is backward-compatible additive change where possible. Consumers should tolerate additional optional fields.
+
+For breaking semantic or structural changes:
+
+- introduce a new major contract version; or
+- introduce a new event contract.
+
+The meaning of an existing Integration Event must not be silently changed.
+
+**2. Durable internal continuation-message evolution**
+
+Durable internal process or application continuation messages are not Integration Events merely because they are persisted in the Outbox.
+
+However, they may survive application deployments. Newer application code must therefore remain able to:
+
+- deserialize;
+- interpret; or
+- explicitly migrate or reject safely
+
+older persisted durable continuation-message versions.
+
+The requirement here is persisted-message compatibility, not cross-module contract stability. Internal continuation messages are not turned into public cross-module contracts.
+
+Domain Events that are purely transient and never durably persisted or exposed outside the module may evolve with the owning module more freely. But once a message is durably persisted and can survive deployment, its persisted representation requires deliberate evolution handling.
+
+### 8.15 Ordering
+
+The architecture does not require global message ordering.
+
+Consumers must not depend on a universal total order across the system.
+
+Where ordering matters for one Aggregate or process, the strategy should use:
+
+- Aggregate or process version;
+- expected process step;
+- authoritative current state
+
+to detect stale or invalid progression.
+
+The Process Manager should not move backwards because an older message is redelivered.
+
+No distributed ordering infrastructure is introduced.
+
+### 8.16 Observability
+
+Reliability mechanisms must be observable.
+
+At the architecture level, structured logs and operational metrics are required for:
+
+- `MessageId`
+- `CorrelationId`
+- `ProcessInstanceId`
+- `BookingId` where relevant
+- message type
+- retry count
+- failed-message / quarantine state
+- Outbox backlog
+- Process Manager waiting / failed state
+
+No specific observability vendor is selected.
+
+The goal is that an operator can answer:
+
+"What happened to Booking X and why did its fulfilment process stop?"
+
+### 8.17 Reliability Failure Examples
+
+#### Scenario A
+
+Booking confirmation commits.
+
+Application crashes before Shipment creation.
+
+Required result:
+
+- a durable `BookingConfirmed` continuation record remains available through the Outbox;
+- after restart, dispatcher or Process Manager resumes;
+- Shipment creation is attempted;
+- no Booking rollback occurs.
+
+#### Scenario B
+
+Payment provider sends `PaymentSucceeded` callback twice.
+
+Required result:
+
+- first callback -> valid Payment transition -> durable `PaymentSucceeded` outcome;
+- second callback -> idempotent no-op.
+
+If `PaymentSucceeded` itself is delivered twice:
+
+- the Process Manager does not advance twice;
+- Booking does not become effectively confirmed twice.
+
+#### Scenario C
+
+Capacity reservation commits.
+
+Process crashes before Process Manager checkpoint is saved.
+
+After restart:
+
+- the same workflow operation may be attempted again using the same stable `OperationId`;
+- Voyage & Capacity must not reserve another capacity unit because of the technical retry.
+
+#### Scenario D
+
+Outbox dispatcher fails repeatedly because of a technical consumer error.
+
+Required result:
+
+- bounded retry;
+- then durable failed-message or quarantine state;
+- with operational visibility.
+
+This is not reinterpreted as a business failure.
+
+### 8.18 What Is Not Being Selected
+
+This architecture does not currently require:
+
+- Kafka
+- RabbitMQ
+- distributed event broker
+- exactly-once message delivery
+- distributed transactions
+- two-phase commit
+- Event Sourcing
+- global ordering
+- Saga framework
+
+The Process Manager is an explicit workflow coordinator but does not require a Saga framework.
+
+Transactional Outbox does not imply Microservices.
+
+Inbox or deduplication does not imply a message broker.
+
+### 8.19 Future Broker Extraction Path
+
+The future evolution path is:
+
+Current:
+
+`Aggregate transaction -> Outbox -> durable dispatcher -> in-process boundary handler`
+
+Possible future extraction:
+
+`Aggregate transaction -> same Outbox concept -> broker publisher -> message broker -> remote consumer`
+
+The architecture intends to preserve:
+
+- boundary contracts;
+- `MessageId`;
+- `CorrelationId`;
+- versioning;
+- idempotent consumer expectations.
+
+while changing the delivery mechanism.
+
+This migration is not claimed to be free. Future broker or service extraction may still require changes in:
+
+- serialization;
+- deployment;
+- network failures;
+- observability;
+- schema compatibility;
+- operational ownership;
+- eventual consistency windows.
+
+Broker operations and independent consumer deployment also become relevant operational concerns in that future shape.
+
+### 8.20 Reliability Summary Table
+
+| Concern | Selected strategy | Reason |
+| --- | --- | --- |
+| Delivery semantics | At-least-once | practical durable delivery |
+| Duplicate delivery | Idempotent consumers | required for correctness |
+| Producer atomicity | Transactional Outbox | avoids DB/message dual-write |
+| Consumer dedupe | Inbox / processed-message where needed | prevents repeated effects |
+| Process recovery | Durable Process Manager checkpoints | workflow spans transactions/restarts |
+| Retry | Bounded technical retry | transient failures only |
+| Poison processing | Failed-message / quarantine; DLQ if broker later | operational recovery |
+| Correlation | `MessageId` + `CorrelationId` + `CausationId` | traceability |
+| Versioning | Explicit durable-message / Integration Event versioning | supports contract and persisted-message evolution |
+| Ordering | No global ordering | rely on local/process state |
+
+### 8.21 Still Unresolved Business Questions
+
+Reliability design must not resolve business hotspots. The following remain unresolved:
+
+- H-07 Capacity Reservation expiration
+- H-08 capacity after Payment failure
+- H-09a arrangement selection
+- H-09b deferred payment satisfaction
+- H-10 Business Payment Retry
+- H-11 Shipment business recovery
+- H-12 cancellation consequences
+- H-13 refunds / fees
+- H-17 credit lifecycle
+
+Technical retry must not be used to answer these business questions.
 
 ---
 

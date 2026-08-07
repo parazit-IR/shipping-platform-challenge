@@ -991,7 +991,398 @@ These are boundary contracts, not transport decisions. Their purpose is to make 
 
 ## 5. Context Map
 
-> **Placeholder — intentionally not designed yet.**
+This section defines the strategic DDD Context Map for the reviewed Bounded Contexts. The Context Map describes relationships between Bounded Contexts, their decision authority, dependency direction, and the kinds of information that cross those boundaries.
+
+The Context Map is not:
+
+- a network topology;
+- a service diagram;
+- a database diagram;
+- an event topology;
+- a module dependency graph.
+
+Its purpose is to make model authority and cross-context dependency explicit without yet deciding transport, runtime interaction style, or technical integration mechanisms.
+
+### 5.1 Purpose
+
+The reviewed domain contains multiple meaningful Bounded Contexts:
+
+- Commercial Relationship
+- Booking
+- Pricing & Quotation
+- Voyage & Capacity
+- Payment & Settlement
+- Shipment Execution
+
+The Context Map explains how these Bounded Contexts depend on one another at the business-boundary level. It clarifies which context is authoritative for which decision, why another context depends on that decision, and what kind of contract data may cross the boundary.
+
+This matters because the Booking-centered workflow crosses multiple domain authorities, but that does not mean the models should be merged. The Context Map preserves the distinction between dependency and ownership.
+
+### 5.2 Context Relationships
+
+Only relationships clearly supported by the challenge and the reviewed Domain Design are documented here. Additional direct relationships are not introduced merely to make the map denser.
+
+#### Commercial Relationship -> Booking
+
+**Authoritative / Source Context**
+
+Commercial Relationship
+
+**Consuming / Dependent Context**
+
+Booking
+
+**Why the dependency exists**
+
+Booking cannot create or progress a Booking commitment correctly unless authoritative commercial evidence exists about Customer existence, Agreement eligibility, and relevant Agreement terms.
+
+**Business decision / information owned by the source context**
+
+- Customer existence for commercial purposes
+- Agreement eligibility
+- Agreement commercial terms
+
+**Information crossing the boundary**
+
+- `CustomerId`
+- `AgreementId`
+- eligibility result or other authoritative eligibility evidence
+- relevant commercial terms snapshot where genuinely needed by Booking
+
+**What must not cross the boundary**
+
+- internal Agreement domain objects
+- internal Commercial Relationship decision logic
+- direct mutation of Agreement or Customer commercial state by Booking
+
+**Whether a formal strategic DDD relationship pattern is justified**
+
+An authority and dependency relationship is clear, but no stronger strategic pattern is asserted yet.
+
+#### Commercial Relationship -> Pricing & Quotation
+
+**Authoritative / Source Context**
+
+Commercial Relationship
+
+**Consuming / Dependent Context**
+
+Pricing & Quotation
+
+**Why the dependency exists**
+
+Pricing & Quotation may require Agreement-related commercial facts to calculate a commercially valid Quotation, including discounts, permitted routes or container constraints, and other applicable terms.
+
+**Business decision / information owned by the source context**
+
+- Agreement commercial terms
+- commercial constraints relevant to pricing inputs
+- any supported Agreement-based commercial facts consumed by pricing
+
+**Information crossing the boundary**
+
+- `CustomerId`
+- `AgreementId`
+- discount terms where applicable
+- allowed route or container constraints where applicable
+- relevant commercial terms snapshot needed for quotation calculation
+
+**What must not cross the boundary**
+
+- Agreement internal model
+- Agreement decision logic copied into Pricing & Quotation
+- direct mutation of Commercial Relationship state by Pricing & Quotation
+
+**Whether a formal strategic DDD relationship pattern is justified**
+
+An authority and dependency relationship is clear, but no stronger strategic pattern is asserted yet.
+
+#### Booking -> Pricing & Quotation
+
+**Authoritative / Source Context**
+
+Booking
+
+**Consuming / Dependent Context**
+
+Pricing & Quotation
+
+**Why the dependency exists**
+
+Pricing & Quotation needs Booking request facts in order to calculate a Quotation, but Booking does not own price calculation, Quotation validity, or Quotation acceptance.
+
+**Business decision / information owned by the source context**
+
+- Booking request facts as Booking defines them
+- the decision that a pricing request should be made for a given Booking state
+
+**Information crossing the boundary**
+
+- `BookingId`
+- `CustomerId`
+- `AgreementId`
+- origin
+- destination
+- requested Voyage reference
+- container demand
+
+**What must not cross the boundary**
+
+- Booking internal Aggregate behavior
+- Quotation calculation logic inside Booking
+- direct mutation of Quotation state by Booking other than through explicit cross-context contract interaction
+
+**Whether a formal strategic DDD relationship pattern is justified**
+
+A clear dependency exists in both directions across the broader business flow, but no stronger strategic pattern is asserted yet.
+
+#### Pricing & Quotation -> Booking
+
+**Authoritative / Source Context**
+
+Pricing & Quotation
+
+**Consuming / Dependent Context**
+
+Booking
+
+**Why the dependency exists**
+
+Booking requires authoritative Quotation results and Quotation validity evidence for confirmation decisions, while Pricing & Quotation remains the owner of price, validity, expiration, and acceptance behavior.
+
+**Business decision / information owned by the source context**
+
+- price calculation
+- Quotation validity
+- Quotation acceptance outcome
+
+**Information crossing the boundary**
+
+- `QuotationId`
+- quotation result
+- quotation validity result
+- quotation acceptance outcome
+
+**What must not cross the boundary**
+
+- Quotation internal domain objects imported into Booking
+- price-calculation logic inside Booking
+- direct mutation of Quotation internals by Booking
+
+**Whether a formal strategic DDD relationship pattern is justified**
+
+An authority and dependency relationship is clear, but no stronger strategic pattern is asserted yet.
+
+#### Booking -> Voyage & Capacity
+
+**Authoritative / Source Context**
+
+Booking
+
+**Consuming / Dependent Context**
+
+Voyage & Capacity
+
+**Why the dependency exists**
+
+Voyage & Capacity needs Booking identity, requested Voyage, and capacity demand to evaluate reservation or release, but Booking does not own capacity availability or no-overbooking decisions.
+
+**Business decision / information owned by the source context**
+
+- the Booking request that needs capacity support
+- Booking identity associated with the requested reservation or release
+
+**Information crossing the boundary**
+
+- `BookingId`
+- requested Voyage reference
+- capacity demand facts
+
+**What must not cross the boundary**
+
+- Booking mutating available capacity directly
+- Booking importing Voyage & Capacity internal reservation model
+- cross-context object graph navigation between Booking and Voyage state
+
+**Whether a formal strategic DDD relationship pattern is justified**
+
+A clear dependency exists in both directions across the broader business flow, but no stronger strategic pattern is asserted yet.
+
+#### Voyage & Capacity -> Booking
+
+**Authoritative / Source Context**
+
+Voyage & Capacity
+
+**Consuming / Dependent Context**
+
+Booking
+
+**Why the dependency exists**
+
+Booking needs authoritative reservation, release, or capacity-availability outcomes before it can make its own confirmation or cancellation-related decisions.
+
+**Business decision / information owned by the source context**
+
+- capacity availability
+- capacity reservation
+- capacity release
+- no-overbooking decision
+
+**Information crossing the boundary**
+
+- reservation result
+- release result
+- capacity availability outcome where genuinely needed
+
+**What must not cross the boundary**
+
+- internal Voyage Aggregate state imported into Booking
+- direct manipulation of available capacity by Booking
+- `CapacityReservation` internals exposed as Booking-owned structures
+
+**Whether a formal strategic DDD relationship pattern is justified**
+
+An authority and dependency relationship is clear, but no stronger strategic pattern is asserted yet.
+
+#### Booking -> Payment & Settlement
+
+**Authoritative / Source Context**
+
+Booking
+
+**Consuming / Dependent Context**
+
+Payment & Settlement
+
+**Why the dependency exists**
+
+Payment & Settlement must know which Booking or settlement need is being processed, while Booking does not own settlement lifecycle or payment outcome. The relationship is limited to establishing or referencing the settlement need and consuming the resulting authoritative outcome.
+
+**Business decision / information owned by the source context**
+
+- the existence of a Booking-related settlement need where applicable
+
+**Information crossing the boundary**
+
+- `BookingId`
+- settlement need reference or settlement initiation facts where applicable
+
+**What must not cross the boundary**
+
+- Booking embedding payment lifecycle logic
+- Booking directly mutating Payment state
+- premature resolution of H-09a, H-09b, or H-17 through the Context Map
+
+**Whether a formal strategic DDD relationship pattern is justified**
+
+A clear dependency exists in both directions across the broader business flow, but no stronger strategic pattern is asserted yet.
+
+#### Payment & Settlement -> Booking
+
+**Authoritative / Source Context**
+
+Payment & Settlement
+
+**Consuming / Dependent Context**
+
+Booking
+
+**Why the dependency exists**
+
+Booking requires authoritative settlement outcome evidence for its own confirmation logic, while Payment & Settlement owns settlement lifecycle, success or failure outcome, and protection against repeated successful settlement.
+
+**Business decision / information owned by the source context**
+
+- settlement lifecycle
+- successful or failed settlement outcome
+- protection against repeated successful settlement of the same obligation
+
+**Information crossing the boundary**
+
+- settlement outcome
+- payment status evidence where genuinely needed by Booking confirmation logic
+
+**What must not cross the boundary**
+
+- Payment internal domain objects imported into Booking
+- payment retry policy assumptions used to resolve still-open hotspots
+- direct mutation of Payment Aggregate state by Booking
+
+**Whether a formal strategic DDD relationship pattern is justified**
+
+An authority and dependency relationship is clear, but no stronger strategic pattern is asserted yet.
+
+#### Booking -> Shipment Execution
+
+**Authoritative / Source Context**
+
+Booking
+
+**Consuming / Dependent Context**
+
+Shipment Execution
+
+**Why the dependency exists**
+
+Shipment Execution may only create a Shipment when authoritative evidence shows that the Booking is Confirmed. Shipment Execution depends on that fact, but it does not own Booking confirmation.
+
+**Business decision / information owned by the source context**
+
+- Booking confirmation
+- confirmed-Booking evidence
+
+**Information crossing the boundary**
+
+- `BookingId`
+- confirmed-Booking evidence
+
+**What must not cross the boundary**
+
+- Shipment Execution mutating Booking state
+- Booking Aggregate internals copied into Shipment Execution
+- cross-context Aggregate navigation between Shipment and Booking
+
+**Whether a formal strategic DDD relationship pattern is justified**
+
+An authority and dependency relationship is clear, but no stronger strategic pattern is asserted yet.
+
+No additional direct Context relationship is asserted at this stage. In particular, direct relationships are not invented between non-Booking contexts unless the reviewed domain clearly requires them.
+
+### 5.3 Strategic DDD Relationship Patterns
+
+The reviewed domain clearly establishes several authority and dependency relationships between Bounded Contexts, but the evidence does not yet justify stronger formal strategic DDD relationship patterns such as Shared Kernel, Partnership, Anti-Corruption Layer, Open Host Service, or Published Language.
+
+The following cautions apply:
+
+- Shared Kernel is not justified because the reviewed design explicitly protects independent domain models and rejects shared domain objects across boundaries.
+- Partnership is not justified because no jointly governed cross-context model or co-owned strategic process has been established.
+- Anti-Corruption Layer is not asserted because there is not yet enough evidence that one context must defensively translate a foreign model to protect itself from semantic corruption.
+- Open Host Service is not asserted because no explicit public protocol or integration surface has been designed yet.
+- Published Language is not asserted because contract concepts exist, but their formal shared language and transport-independent shape are not yet designed.
+- Separate Ways is not asserted for the core reviewed relationships because those contexts do depend on each other for key business decisions.
+
+At this stage, the only safe statement is:
+
+No stronger strategic pattern is asserted yet.
+
+### 5.4 Context Map Diagram
+
+The Context Map diagram is maintained in [context-map.md](diagrams/context-map.md). It shows the six reviewed Bounded Contexts and the authority and dependency relationships that are currently justified.
+
+The diagram is intentionally a strategic map of domain boundaries. It does not show HTTP, messaging, databases, REST endpoints, process managers, Sagas, or deployment/runtime topology.
+
+### 5.5 Boundary Protection
+
+The Context Map depends on explicit boundary protection rules:
+
+- Bounded Contexts exchange contract data, not internal Domain objects.
+- Each context keeps its own model.
+- Identical business words do not imply identical model objects.
+- Cross-context IDs are references, not Aggregate navigation.
+- No context may mutate another context's Aggregate directly.
+
+These rules preserve the reviewed domain boundaries while still allowing necessary business collaboration across contexts.
 
 ---
 

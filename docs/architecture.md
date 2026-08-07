@@ -3057,4 +3057,675 @@ Technical retry must not be used to answer these business questions.
 
 ## 9. Architectural Decisions and Trade-offs
 
-> **Placeholder — intentionally not designed yet.**
+This section summarizes the major architecture decisions already established in Sections 1–8. The goal is not to introduce new architecture, but to restate the selected approaches, their trade-offs, and the conditions under which they should be revisited.
+
+### 9.1 Decision Record Format
+
+Architecture decisions in this document are evaluated using:
+
+1. Problem / context
+2. Selected approach
+3. Rejected or deferred alternative
+4. Benefit
+5. Cost / risk
+6. Revisit condition
+
+A good architecture decision includes both benefits and costs. No selected approach here is presented as universally best; each one is justified against the current challenge scope, current evidence, and current unresolved questions.
+
+### 9.2 ADR-01 — Modular Monolith
+
+**Problem / context**
+
+The domain contains multiple meaningful Bounded Contexts and independent Aggregate consistency boundaries, but the challenge provides no evidence requiring runtime distribution.
+
+**Selected approach**
+
+Modular Monolith with explicit internal business-module boundaries.
+
+Internal modules:
+
+- Commercial
+- Booking
+- Pricing
+- Voyage
+- Payment
+- Shipment
+
+The selected position is:
+
+Microservice-ready, not Microservice-first.
+
+Also:
+
+Bounded Context != Microservice.
+
+**Rejected or deferred alternative**
+
+Microservices are rejected for now.
+
+The current evidence does not require:
+
+- independent deployment;
+- independent scaling;
+- separate team ownership;
+- process-level fault isolation;
+- separate technology stacks;
+- independent operational lifecycle.
+
+**Benefits**
+
+- preserves domain boundaries;
+- simpler deployment;
+- easier local development;
+- easier testing;
+- lower operational complexity;
+- Aggregate transactions remain local;
+- supports future extraction through boundary discipline.
+
+**Costs / risks**
+
+- whole application deploys together;
+- accidental module coupling is possible;
+- developers may bypass contracts;
+- shared-database temptation exists;
+- later extraction becomes harder if boundaries erode.
+
+**Revisit condition**
+
+Revisit when:
+
+- independent scaling becomes necessary;
+- separate deployment cadence emerges;
+- module-specific SLA or fault isolation is required;
+- separate team ownership emerges;
+- workload characteristics materially diverge.
+
+### 9.3 ADR-02 — Lightweight Hexagonal Architecture
+
+**Problem / context**
+
+Domain logic must remain independent from delivery, persistence, messaging, and external-provider technology, but ceremonial abstraction would add unnecessary complexity.
+
+**Selected approach**
+
+Lightweight Hexagonal Architecture inside each business module.
+
+Conceptual dependency:
+
+```text
+Infrastructure
+    -> Application
+    -> Domain
+```
+
+Driving adapters invoke Application.
+
+Application coordinates use cases.
+
+Domain owns business rules.
+
+Infrastructure implements technical concerns.
+
+Selected abstraction rule:
+
+An abstraction should exist only when it:
+
+1. protects Domain from technology;
+2. expresses a meaningful module or Bounded Context boundary; or
+3. provides meaningful testability.
+
+**Rejected or deferred alternative**
+
+Ceremonial Hexagonal or Clean Architecture where interfaces and layers are introduced mechanically for every class is rejected.
+
+**Benefits**
+
+- technology-independent Domain;
+- testability;
+- explicit boundaries;
+- future infrastructure replacement.
+
+**Costs / risks**
+
+- additional types and indirection;
+- unnecessary abstractions if applied mechanically;
+- architecture can become harder to navigate if over-layered.
+
+**Revisit condition**
+
+If a module becomes trivial enough that a layer adds no value, simplify it.
+
+If infrastructure complexity increases, stronger ports and adapters may become justified.
+
+### 9.4 ADR-03 — Explicit Process Manager
+
+**Problem / context**
+
+The fulfilment workflow crosses:
+
+Pricing
+-> Voyage
+-> Payment / Commercial
+-> Booking
+-> Shipment
+
+Embedding workflow progression inside individual domain modules would distribute process knowledge and increase coupling.
+
+**Selected approach**
+
+`BookingFulfilmentProcessManager`
+
+located conceptually in:
+
+`Booking Module -> Application layer`
+
+It coordinates authoritative outcomes but owns none of the participating domain decisions.
+
+**Rejected or deferred alternative**
+
+Direct module-to-module workflow chaining such as:
+
+`Pricing -> Voyage -> Payment -> Booking -> Shipment`
+
+is rejected.
+
+No new Workflow Bounded Context is introduced now.
+
+**Benefits**
+
+- workflow visibility;
+- centralized coordination logic;
+- clearer failure stop points;
+- easier testing;
+- domain modules remain focused on their own decisions;
+- better future extraction boundary.
+
+**Costs / risks**
+
+- Process Manager introduces explicit process state;
+- durable coordination is required;
+- it can become an orchestration "god object" if domain rules leak into it.
+
+**Mitigation**
+
+The Process Manager must not:
+
+- calculate prices;
+- decide Agreement eligibility;
+- modify capacity directly;
+- decide Payment success;
+- bypass Booking invariants;
+- create Shipment domain state directly.
+
+**Revisit condition**
+
+If workflow becomes trivial, direct application coordination may be enough.
+
+If multiple unrelated business processes emerge, reconsider whether coordination belongs in separate application components or another explicit process boundary.
+
+### 9.5 ADR-04 — Local Aggregate Transactions
+
+**Problem / context**
+
+The main Booking flow crosses several Aggregate and Bounded Context authorities.
+
+**Selected approach**
+
+Each Aggregate owns its own local strong-consistency transaction.
+
+Examples:
+
+- Quotation acceptance transaction
+- Capacity reservation transaction
+- Payment transaction
+- Booking confirmation transaction
+- Shipment creation transaction
+
+**Rejected or deferred alternative**
+
+One transaction around the entire Booking fulfilment workflow is rejected.
+
+Distributed transactions and two-phase commit are also rejected.
+
+**Benefits**
+
+- Aggregate boundaries remain meaningful;
+- invariant ownership stays local;
+- lower coupling;
+- easier future extraction;
+- avoids distributed transaction complexity.
+
+**Costs / risks**
+
+- partial progress can exist;
+- later steps may fail after earlier steps commit;
+- recovery and compensation become necessary;
+- eventual process consistency must be handled explicitly.
+
+**Revisit condition**
+
+Do not widen the transaction merely because workflow spans multiple steps.
+
+Only reconsider an Aggregate boundary if new business invariants require strong consistency over data currently separated.
+
+### 9.6 ADR-05 — Compensation Instead of Cross-Aggregate Rollback
+
+**Problem / context**
+
+A later business failure may occur after an earlier Aggregate transaction has already committed.
+
+**Selected approach**
+
+Use explicit compensating business actions only where business semantics justify them.
+
+Example under A-08:
+
+`BookingCancelled -> ReleaseCapacity`
+
+`ReleaseCapacity` is:
+
+- a new Voyage & Capacity transaction;
+- not rollback of the original `ReserveCapacity` transaction.
+
+**Rejected or deferred alternative**
+
+Rolling back previously committed state across Aggregate boundaries is rejected.
+
+**Benefits**
+
+- aligns recovery with business semantics;
+- preserves local transaction boundaries;
+- makes failure handling explicit.
+
+**Costs / risks**
+
+- compensation may itself fail;
+- compensation rules require actual business evidence;
+- intermediate states remain visible.
+
+**Important limitation**
+
+Not every failure has compensation.
+
+Examples:
+
+- expired Quotation before acceptance -> no compensation;
+- capacity reservation rejected -> no compensation;
+- `PaymentFailed` -> capacity consequence remains H-08;
+- `ShipmentCreationFailed` -> Booking remains `Confirmed` under A-10.
+
+No additional compensation is invented here.
+
+**Revisit condition**
+
+Only when new business evidence justifies a new compensating action or changes the semantics of an existing one.
+
+### 9.7 ADR-06 — Hybrid Synchronous / Durable Asynchronous Interaction
+
+**Problem / context**
+
+Not every module interaction has the same latency or reliability needs.
+
+**Selected approach**
+
+Hybrid interaction model.
+
+Prefer synchronous in-process contracts when:
+
+- immediate authoritative result is required;
+- caller and callee are inside the same Modular Monolith;
+- asynchronous processing provides no meaningful benefit.
+
+Use durable asynchronous continuation when:
+
+- originating transaction has already committed;
+- continuation must survive application crash or restart;
+- outcome naturally arrives later;
+- duplicate delivery must be tolerated.
+
+Examples of potential synchronous interaction:
+
+- Agreement eligibility decision
+- `ReserveCapacity`
+- `ConfirmBooking`
+
+Examples of potential durable continuation:
+
+- `QuotationAccepted` starting fulfilment
+- asynchronous Payment outcome
+- `BookingConfirmed` continuation toward Shipment
+- `BookingCancelled` continuation toward `ReleaseCapacity`
+
+**Rejected or deferred alternative**
+
+The following are rejected:
+
+- synchronous-only architecture;
+- event-driven-everything architecture.
+
+**Benefits**
+
+- lower complexity for immediate decisions;
+- durability where actually required;
+- avoids artificial eventual consistency.
+
+**Costs / risks**
+
+- two interaction styles must be understood;
+- developers must know which semantics apply;
+- inconsistent use could make the workflow hard to reason about.
+
+**Revisit condition**
+
+If modules become remote services, more interactions may require asynchronous or network-aware contracts.
+
+### 9.8 ADR-07 — Transactional Outbox Without Broker-First Design
+
+**Problem / context**
+
+A committed Aggregate change may need reliable process continuation.
+
+The architecture must avoid:
+
+database commit succeeds
+but
+message or continuation is lost.
+
+**Selected approach**
+
+Transactional Outbox.
+
+Aggregate state and Outbox record commit atomically in the same local transaction.
+
+Current delivery:
+
+`Outbox -> durable dispatcher -> in-process handler`
+
+**Rejected or deferred alternative**
+
+Introducing Kafka or RabbitMQ only to provide durable internal messaging is rejected for the current scope.
+
+**Benefits**
+
+- closes producer dual-write gap;
+- supports crash recovery;
+- works inside the current Modular Monolith;
+- creates future broker extraction path.
+
+**Costs / risks**
+
+- Outbox backlog must be managed;
+- dispatcher requires operational monitoring;
+- duplicate delivery remains possible;
+- persisted messages require evolution and version handling.
+
+**Important limitation**
+
+Transactional Outbox does not provide exactly-once delivery.
+
+**Revisit condition**
+
+Introduce a broker only when operational or runtime requirements justify it, such as:
+
+- extracted services;
+- independent consumer deployment;
+- higher fan-out;
+- external integration needs;
+- independent scaling.
+
+### 9.9 ADR-08 — At-Least-Once + Idempotency
+
+**Problem / context**
+
+Durable message delivery and retry may produce duplicates.
+
+**Selected approach**
+
+At-least-once delivery
++
+idempotent processing
++
+local atomic transactions
+
+Target outcome:
+
+effectively-once business effects.
+
+**Rejected or deferred alternative**
+
+Claiming end-to-end exactly-once message delivery is rejected.
+
+Required idempotency layers:
+
+- Domain idempotency;
+- Consumer / Message idempotency;
+- Operation idempotency.
+
+Examples:
+
+- duplicate Payment callback -> no second successful settlement;
+- duplicate `PaymentSucceeded` delivery -> Process Manager does not advance twice;
+- `ReserveCapacity` unknown timeout -> retry with same `OperationId`.
+
+**Benefits**
+
+- realistic delivery semantics;
+- recovery from transient failure;
+- avoids false exactly-once guarantees.
+
+**Costs / risks**
+
+- every duplicate-sensitive consumer needs correct idempotency;
+- technical deduplication must be concurrency-safe;
+- message identities and `OperationId`s must be managed correctly.
+
+**Revisit condition**
+
+Exactly-once transport features from a future broker may be used as an optimization where available, but domain correctness must still not depend on transport-level exactly-once guarantees.
+
+### 9.10 ADR-09 — Business Failure vs Technical Failure
+
+**Problem / context**
+
+Retry and DLQ mechanisms can accidentally reinterpret valid business outcomes as infrastructure failures.
+
+**Selected approach**
+
+Explicit distinction.
+
+Business outcomes include:
+
+- `AgreementIneligible`
+- `QuotationExpired`
+- `CapacityReservationRejected`
+- `PaymentFailed`
+- `CreditRejected`
+
+These are processed outcomes.
+
+They are not:
+
+- technical retry candidates;
+- poisoned messages;
+- DLQ entries.
+
+Technical transient failures may receive:
+
+- bounded retry;
+- backoff;
+- jitter where appropriate.
+
+Repeated technical processing failure may enter:
+
+- failed-message / quarantine state;
+- future broker DLQ if a broker exists.
+
+**Rejected or deferred alternative**
+
+Treating valid business outcomes as infrastructure failures is rejected.
+
+**Benefits**
+
+- technical infrastructure does not invent business behavior;
+- retries remain safe and understandable;
+- operations teams can distinguish broken processing from normal rejection.
+
+**Costs / risks**
+
+- failure classification must be explicit;
+- incorrect classification can cause harmful retries or lost recovery.
+
+**Revisit condition**
+
+Retry counts and backoff timing are implementation and operational tuning decisions and may change without changing the business model.
+
+### 9.11 ADR-10 — No Global Message Ordering
+
+**Problem / context**
+
+Asynchronous delivery can arrive more than once or out of the expected physical delivery sequence.
+
+**Selected approach**
+
+Do not require global message ordering.
+
+Where order matters, use:
+
+- Aggregate version;
+- process version;
+- expected process step;
+- authoritative current state.
+
+**Rejected or deferred alternative**
+
+Distributed total ordering infrastructure is rejected.
+
+**Benefits**
+
+- simpler reliability model;
+- lower infrastructure complexity;
+- avoids unnecessary coupling between unrelated processes.
+
+**Costs / risks**
+
+- consumers must detect stale messages;
+- handlers cannot assume physical delivery order equals business order.
+
+**Revisit condition**
+
+If a future isolated business capability truly requires strict ordering, solve it within the narrowest justified partition or process boundary rather than introducing global ordering.
+
+### 9.12 ADR-11 — Durable Message Versioning
+
+**Problem / context**
+
+Durable messages can survive deployment and Integration Events may become long-lived module contracts.
+
+**Selected approach**
+
+Two separate evolution strategies.
+
+Integration Events:
+
+- deliberate contract versioning;
+- backward-compatible additive changes where possible;
+- new major version or contract for breaking changes.
+
+Durable internal continuation messages:
+
+- persisted-message compatibility across deployment;
+- newer versions must deserialize, interpret, migrate, or reject older persisted versions safely.
+
+**Rejected or deferred alternative**
+
+Treating all durable internal messages as public Integration Events is rejected.
+
+Silently changing message meaning is also rejected.
+
+**Benefits**
+
+- safer deployment;
+- better future extraction readiness;
+- durable Outbox records do not become deployment hazards.
+
+**Costs / risks**
+
+- compatibility must be tested;
+- old message formats may need support during migration.
+
+**Revisit condition**
+
+Retention strategy and migration mechanics may be refined during implementation and operations.
+
+### 9.13 Deferred Decisions
+
+The following important architecture and implementation choices are intentionally not yet selected:
+
+- concrete persistence technology or topology beyond Domain independence;
+- one database vs module-specific persistence boundaries;
+- database schema strategy;
+- EF Core mapping details;
+- concrete concurrency implementation for Voyage capacity;
+- concrete Outbox / Inbox schema;
+- exact retry counts and timeout values;
+- concrete observability platform;
+- concrete external Payment provider;
+- message broker;
+- service extraction.
+
+Section 1.14 remains the canonical complete list of unresolved business hotspots.
+
+Section 9 does not resolve, close, or reinterpret any hotspot from Section 1.14.
+
+The hotspot list below contains only those most directly relevant to the architectural decisions summarized in Section 9:
+
+- H-01 Agreement active / valid meaning
+- H-03 validation timing
+- H-05 accepted Quotation expiration semantics
+- H-07 Capacity Reservation expiration
+- H-08 capacity after Payment failure
+- H-09a arrangement selection
+- H-09b deferred payment satisfaction
+- H-10 Business Payment Retry
+- H-11 Shipment recovery / business recovery
+- H-12 cancellation states and consequences
+- H-13 refunds / fees
+- H-17 credit lifecycle
+- H-18 Quotation validity criteria
+
+Deferring a decision is intentional when current requirements do not provide enough evidence to justify committing to it.
+
+### 9.14 Decision Summary Matrix
+
+| Decision | Selected | Rejected / Deferred | Main Trade-off | Revisit Trigger |
+| --- | --- | --- | --- | --- |
+| Architecture style | Modular Monolith | Microservices deferred | simpler operations vs shared deployment unit | independent scaling / deployment / ownership pressures |
+| Internal module architecture | Lightweight Hexagonal Architecture | ceremonial layering rejected | Domain protection vs extra indirection | layers stop adding value or infra complexity grows |
+| Workflow coordination | `BookingFulfilmentProcessManager` | direct module chaining rejected | explicit coordination vs durable process state | workflow becomes trivial or multiple distinct processes emerge |
+| Transaction model | local Aggregate transactions | one workflow-wide transaction; distributed tx deferred | clean boundaries vs partial progress | only if new invariants require wider consistency |
+| Compensation | explicit business compensation where justified | cross-Aggregate rollback rejected | semantic recovery vs visible intermediate states | new business evidence for compensation rules |
+| Interaction model | hybrid sync + durable async | sync-only; async-everything rejected | fit-for-purpose semantics vs two styles to reason about | more remote interactions or service extraction |
+| Producer reliability | Transactional Outbox | broker-first internal messaging deferred | closes dual-write gap vs Outbox backlog / dispatcher ops | fan-out, extraction, external integration, scaling |
+| Delivery semantics | at-least-once + idempotency | exactly-once claim rejected | realistic reliability vs duplicate-handling burden | future transport optimization, not correctness dependency |
+| Failure classification | business vs technical separated | treating business rejections as retry / DLQ | safer operations vs classification discipline | implementation / ops tuning of retry boundaries |
+| Message ordering | no global ordering | distributed total ordering rejected | lower complexity vs stale-message checks | narrow capability with proven strict-order need |
+| Message versioning | explicit durable-message / Integration Event evolution | silent meaning change; all durable messages as public contracts | safer deployment vs compatibility support burden | retention and migration policy refinement |
+| Broker strategy | no broker required today | Kafka / RabbitMQ deferred | lower current complexity vs fewer broker features today | extracted services, independent consumers, higher fan-out |
+
+### 9.15 Final Architecture Position
+
+The final architecture position is:
+
+- DDD-based Modular Monolith;
+- six explicit business modules;
+- Lightweight Hexagonal Architecture;
+- local Aggregate consistency;
+- explicit `BookingFulfilmentProcessManager`;
+- compensation rather than distributed rollback;
+- hybrid synchronous / durable asynchronous interaction;
+- Transactional Outbox;
+- at-least-once + idempotency;
+- no broker required today;
+- Microservice-ready through boundary discipline.
+
+This architecture optimizes for the current evidence and challenge scope while preserving explicit conditions under which major decisions should be revisited.

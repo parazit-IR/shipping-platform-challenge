@@ -564,3 +564,523 @@ However, the generated model was treated as a draft.
 I manually reviewed the model against the original challenge and the approved requirements analysis, rejected unsupported behavior, corrected Event Storming semantics, preserved unresolved business questions, and prevented candidate domain boundaries from becoming premature architecture decisions.
 
 The final Event Storming classifications and modelling decisions therefore remain candidate-owned.
+
+## AI-Assisted Domain Design and Candidate Corrections
+
+AI was used to transform the reviewed Requirements Analysis and Event Storming outputs into an initial Domain Design containing:
+
+- candidate Subdomains;
+- proposed Bounded Contexts;
+- candidate Aggregates and Aggregate Roots;
+- Value Objects;
+- invariants;
+- data ownership;
+- logical transaction boundaries.
+
+The AI-generated design was treated as a proposal rather than an authoritative model.
+
+I reviewed each proposed boundary against the original challenge, the approved requirements analysis, and the Event Storming results. The review focused especially on preventing business nouns or Event Storming decision owners from being promoted automatically into Aggregates or architectural boundaries.
+
+### 1. Agreement Was Promoted Too Quickly to an Aggregate Root
+
+**Initial AI suggestion**
+
+The initial Domain Design treated `Agreement` as a definite Aggregate Root.
+
+**Problem identified**
+
+Agreement clearly owns commercial terms and the eligibility decision:
+
+> Is this Agreement eligible for this Booking?
+
+However, the supplied challenge does not describe a meaningful Agreement state-changing lifecycle such as creation, amendment, activation, suspension, or concurrent consistency rules.
+
+Being the authority for a business decision is not by itself sufficient evidence that a concept must be an Aggregate Root.
+
+**Candidate correction**
+
+I changed the classification to:
+
+`Agreement = Candidate Aggregate Root / domain decision model`
+
+Commercial Relationship remains authoritative for Agreement eligibility, but final Aggregate Root status remains provisional until state-changing consistency requirements justify it.
+
+---
+
+### 2. VoyageCapacity Was Introduced as a Separate Aggregate Too Early
+
+**Initial AI suggestion**
+
+The AI initially modelled `VoyageCapacity` as the natural Aggregate Root responsible for capacity reservations.
+
+**Problem identified**
+
+The original challenge explicitly defines `total capacity` and `available capacity` as properties of `Voyage`.
+
+Creating a separate `VoyageCapacity` Aggregate would therefore introduce an additional model boundary that was not yet supported by the requirements.
+
+**Candidate correction**
+
+I compared two designs explicitly:
+
+**Option A**
+`Voyage` owns schedule, status, total capacity, available capacity, and Capacity Reservations.
+
+**Option B**
+`VoyageCapacity` becomes a separate Aggregate referencing `VoyageId`.
+
+I selected:
+
+`Voyage = provisionally preferred Aggregate Root`
+
+because it is the smallest model directly supported by the challenge.
+
+`VoyageCapacity` remains a possible future Aggregate if an independently managed capacity lifecycle later emerges.
+
+The important invariant remains independent of the name:
+
+`AvailableCapacity >= 0`
+
+and exactly one consistency boundary must protect the no-overbooking rule.
+
+---
+
+### 3. Payment Callback Identity Was Mixed with the Domain Model
+
+**Initial AI suggestion**
+
+Some generated Payment designs proposed storing callback identifiers, idempotency keys, or processed-message identities directly as part of Payment domain state.
+
+**Problem identified**
+
+The business requirement is:
+
+- technical retry must not double-charge;
+- duplicate callbacks must not cause duplicate Booking confirmation.
+
+How an external duplicate delivery is technically identified is an architecture concern.
+
+Callback IDs, Inbox records, idempotency keys, or processed-message tables are possible implementation mechanisms, but they are not automatically Domain concepts.
+
+**Candidate correction**
+
+I separated the responsibilities.
+
+**Domain responsibility**
+
+`one settlement obligation -> at most one successful settlement outcome`
+
+**Architecture responsibility**
+
+detecting and suppressing duplicate external delivery.
+
+The Payment Aggregate therefore does not require external callback identity as Domain state.
+
+---
+
+### 4. ContainerRequest Was Treated Too Strongly as an Entity
+
+**AI possibility reviewed**
+
+Because a Booking contains one or more Container Requests, an Entity model was considered.
+
+**Problem identified**
+
+The challenge does not provide:
+
+- stable Container Request identity;
+- an independent lifecycle;
+- individual status;
+- individual acceptance or rejection;
+- independently addressable modification.
+
+Creating an Entity without those requirements would add modelling complexity without protecting an actual invariant.
+
+**Candidate correction**
+
+I classified:
+
+`ContainerRequest = PROVISIONAL Value Object inside Booking`
+
+It can later become an Entity if independent identity or lifecycle behavior appears.
+
+It is not promoted to an independent Aggregate.
+
+---
+
+### 5. Booking Was at Risk of Becoming the Owner of the Entire Workflow
+
+**Initial AI tendency**
+
+Because Booking is central to the required business flow, some generated descriptions implicitly positioned Booking as the owner or orchestrator of Agreement, Quotation, Capacity, Payment, and Shipment decisions.
+
+**Problem identified**
+
+Booking is the central commercial commitment lifecycle, but the reviewed Domain Design establishes separate decision authorities:
+
+- Commercial Relationship owns Agreement eligibility;
+- Pricing & Quotation owns Quotation validity;
+- Voyage & Capacity owns capacity reservation;
+- Payment & Settlement owns settlement outcome;
+- Shipment Execution owns operational Shipment lifecycle.
+
+Making Booking the owner of all those decisions would collapse the Bounded Context boundaries discovered during Event Storming.
+
+**Candidate correction**
+
+I retained Booking as the central commercial commitment Aggregate but explicitly stated that it does not own the end-to-end coordination mechanism.
+
+The required flow:
+
+`AcceptQuotation -> ReserveCapacity -> ProcessPayment / ValidateCredit -> ConfirmBooking -> CreateShipment`
+
+crosses multiple consistency boundaries.
+
+It is therefore:
+
+- not one Aggregate;
+- not one transaction.
+
+How that workflow is coordinated was deliberately deferred to the Architecture phase.
+
+---
+
+### 6. Cross-Aggregate Preconditions Were Initially Described as Shared Transactions
+
+**AI tendency reviewed**
+
+Some generated reasoning made operations such as `ConfirmBooking` or `CreateShipment` sound as if all related Aggregates had to be loaded and validated inside the same transaction.
+
+**Problem identified**
+
+This would conflict with the identified Aggregate boundaries and would make later module/service extraction significantly harder.
+
+**Candidate correction**
+
+I distinguished between:
+
+- authoritative external evidence or preconditions;
+- the local Aggregate consistency boundary.
+
+For example:
+
+`CreateShipment`
+
+requires authoritative evidence that Booking is Confirmed, but the Shipment Aggregate owns only its own creation transaction.
+
+Similarly, Booking confirmation consumes authoritative results from Commercial, Pricing, Voyage, and Payment without making those models part of the Booking Aggregate transaction.
+
+---
+
+### Domain Design Outcome
+
+The AI-generated Domain Design was therefore used as a structured proposal.
+
+The candidate retained responsibility for:
+
+- deciding which Bounded Contexts survived Event Storming;
+- deciding which business concepts justified Aggregate boundaries;
+- rejecting noun-driven Aggregate modelling;
+- separating Domain invariants from technical reliability mechanisms;
+- preserving unresolved business hotspots;
+- defining logical consistency and transaction boundaries.
+
+The resulting important decisions include:
+
+- Booking = Aggregate Root;
+- Agreement = Candidate Aggregate Root / domain decision model;
+- Quotation = recommended Aggregate Root;
+- Voyage = provisionally preferred Aggregate Root;
+- ContainerRequest = provisional Value Object;
+- Payment = Candidate Aggregate Root;
+- Shipment = Candidate Aggregate Root;
+- Physical Container remains deferred;
+- end-to-end Booking fulfilment is neither one Aggregate nor one transaction.
+
+---
+
+## AI-Assisted Architecture Design and Candidate Corrections
+
+After the Domain Design was reviewed, AI was used to help evaluate and document the implementation architecture.
+
+The candidate selected the following architecture direction:
+
+- **Modular Monolith**
+- **DDD**
+- **Lightweight Hexagonal Architecture inside business modules**
+- **Microservice-ready, not Microservice-first**
+
+AI was used to challenge, document, and refine that decision rather than choose the architecture autonomously.
+
+### 1. Modular Monolith Was a Candidate-Owned Architecture Decision
+
+**Candidate decision**
+
+I selected a Modular Monolith rather than Microservices.
+
+The reviewed domain already contains meaningful boundaries, but the challenge provides no strong evidence requiring:
+
+- independent deployment;
+- independent scaling;
+- separate team ownership;
+- runtime fault isolation;
+- different technology stacks;
+- independently operated services.
+
+**AI-assisted evaluation**
+
+AI was asked to evaluate the decision against the challenge rather than simply agree with it.
+
+The review identified that Microservices would introduce additional distributed-system concerns such as:
+
+- network failures;
+- eventual consistency;
+- distributed messaging;
+- observability complexity;
+- deployment complexity;
+- more difficult local testing.
+
+Those costs were not justified by the current requirements.
+
+**Candidate conclusion**
+
+The selected principle became:
+
+> Microservice-ready, not Microservice-first.
+
+Microservices remain a future extraction option when operational or organizational evidence justifies them.
+
+---
+
+### 2. Hexagonal Architecture Was Initially at Risk of Becoming Ceremonial
+
+**Architecture concern**
+
+Applying Hexagonal Architecture mechanically could introduce excessive Ports, adapters, interfaces, services, factories, and abstraction layers.
+
+That would conflict with the challenge's preference for engineering judgement rather than unnecessary complexity.
+
+**Candidate correction**
+
+I selected a **Lightweight Hexagonal Architecture**.
+
+The following rule was adopted:
+
+An abstraction must satisfy at least one of:
+
+1. Protect the Domain from technology.
+2. Express a meaningful module or Bounded Context boundary.
+3. Provide meaningful testability.
+
+Otherwise the abstraction should not exist.
+
+This allows Domain code to remain independent from ASP.NET Core, EF Core, PostgreSQL, messaging libraries, payment SDKs, and external APIs without introducing ceremonial layering.
+
+---
+
+### 3. Microservice-Ready Was Explicitly Separated from Distributed Infrastructure
+
+**AI risk identified**
+
+The term `microservice-ready` can easily lead to prematurely introducing:
+
+- one database per module;
+- Kafka between internal modules;
+- network APIs between modules;
+- distributed transactions;
+- infrastructure intended for services that do not yet exist.
+
+**Candidate correction**
+
+I defined microservice readiness as **boundary discipline**, not runtime distribution.
+
+The architecture therefore requires:
+
+- module-owned Domain Models;
+- explicit cross-module contracts;
+- no shared ORM entities;
+- no uncontrolled cross-module persistence access;
+- references through IDs or contract data;
+- local Aggregate transactions;
+- controlled module dependencies.
+
+It does not require distributed infrastructure now.
+
+---
+
+### 4. Bounded Contexts Were Not Automatically Converted into Modules
+
+**Initial architectural possibility**
+
+The reviewed Domain Design contains six main Bounded Contexts, making a one-to-one module mapping an obvious first proposal.
+
+**Problem identified**
+
+A Bounded Context does not automatically equal a Module, just as it does not automatically equal a Microservice.
+
+A mechanical mapping would repeat the same modelling mistake the challenge explicitly warns against.
+
+**Candidate review**
+
+Each proposed module was evaluated using:
+
+- cohesion;
+- lifecycle;
+- domain ownership;
+- invariant ownership;
+- dependency control;
+- future extraction value.
+
+The final candidate mapping is:
+
+- Commercial Relationship -> Commercial Module
+- Booking -> Booking Module
+- Pricing & Quotation -> Pricing Module
+- Voyage & Capacity -> Voyage Module
+- Payment & Settlement -> Payment Module
+- Shipment Execution -> Shipment Module
+
+The mapping is currently close to one-to-one because each boundary has sufficient cohesion and independent decision authority, not because a general rule requires every Bounded Context to become a Module.
+
+---
+
+### 5. Host Was Initially Drawn Too Much Like an Orchestrator
+
+**Initial AI-generated diagram**
+
+The first High-Level Architecture diagram connected the ASP.NET Core Host directly to every module Application layer.
+
+**Problem identified**
+
+Although technically possible as composition wiring, the diagram visually suggested that the Host could be responsible for coordinating the business workflow.
+
+That would conflict with its intended technical role.
+
+**Candidate correction**
+
+The Host was redefined and redrawn as responsible only for:
+
+- startup;
+- composition root wiring;
+- HTTP hosting;
+- runtime configuration.
+
+The revised diagram connects the Host conceptually to module entry boundaries.
+
+Cross-module business coordination remains a separate architectural decision.
+
+---
+
+### 6. Public Contracts Were Initially Too Data-Oriented
+
+**Initial AI suggestion**
+
+Some module contracts were described as generic queries such as:
+
+- Agreement term lookup;
+- Booking state query;
+- Payment status lookup;
+- Shipment status lookup.
+
+**Problem identified**
+
+This risks turning modules into shared-data providers and exposes more of their internal model than consumers actually need.
+
+That weakens information hiding and future extraction capability.
+
+**Candidate correction**
+
+I refined the contract language toward business capabilities and authoritative outcomes, for example:
+
+- Agreement eligibility result;
+- Quotation calculation result;
+- Capacity reservation result;
+- Settlement outcome;
+- confirmed-Booking evidence;
+- Shipment creation outcome.
+
+Contracts should expose what another module needs to make a business decision, not provide generic access to internal Domain state.
+
+Concrete DTOs, interfaces, transport protocols, and sync/async choices remain deferred.
+
+---
+
+### 7. Commercial Responsibility Was Temporarily Overstated
+
+**AI-generated module description**
+
+One draft described the Commercial module as exposing a general:
+
+`commercial payment or credit terms decision`
+
+**Problem identified**
+
+This wording implicitly resolved business questions that are still open:
+
+- H-09a — what selects immediate, deferred, or credit-based confirmation and where does that decision live?
+- H-17 — where credit reservation, consumption, restoration, and concurrency belong.
+
+**Candidate correction**
+
+The contract was narrowed to:
+
+`commercial payment / credit terms result where supported by the Agreement model`
+
+Commercial remains authoritative for Agreement terms without being prematurely assigned ownership of all payment-arrangement or credit decisions.
+
+---
+
+### 8. Quotation Classification Drifted During Architecture Generation
+
+**AI-generated inconsistency**
+
+During Module design, one revision referred to:
+
+`Quotation as candidate Aggregate Root`
+
+even though the approved Domain Design had already classified it as:
+
+`Quotation as recommended Aggregate Root`
+
+**Problem identified**
+
+Architecture documentation must consume approved Domain Design decisions rather than silently change them.
+
+**Candidate correction**
+
+The Module description was corrected back to:
+
+`Quotation as recommended Aggregate Root`
+
+This was a small wording correction but an important example of validating later AI output against earlier candidate-approved decisions.
+
+---
+
+### Architecture Design Outcome
+
+AI accelerated the documentation of architectural alternatives, module responsibilities, isolation rules, contracts, and diagrams.
+
+However, the candidate retained ownership of the important architectural decisions:
+
+- Modular Monolith instead of Microservices;
+- Lightweight rather than ceremonial Hexagonal Architecture;
+- microservice readiness through boundary discipline rather than distributed infrastructure;
+- six business modules only after evaluating their cohesion;
+- Host as technical composition rather than business orchestration;
+- capability-oriented cross-module contracts;
+- preservation of unresolved Domain hotspots;
+- no premature decision on communication style, Process Manager, Saga, messaging, database strategy, or deployment topology.
+
+At this stage, the architecture intentionally leaves the following decisions for subsequent analysis:
+
+- Context Map relationships;
+- synchronous versus asynchronous interaction;
+- cross-module workflow coordination;
+- Process Manager or Saga necessity;
+- failure handling;
+- reliability mechanisms;
+- Outbox / Inbox;
+- messaging technology, if any;
+- persistence and schema strategy.
+
+The architecture remains candidate-owned, with AI acting as an analysis and drafting accelerator rather than the architectural decision maker.

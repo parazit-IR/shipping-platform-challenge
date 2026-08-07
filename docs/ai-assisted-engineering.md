@@ -1084,3 +1084,377 @@ At this stage, the architecture intentionally leaves the following decisions for
 - persistence and schema strategy.
 
 The architecture remains candidate-owned, with AI acting as an analysis and drafting accelerator rather than the architectural decision maker.
+
+
+
+## AI-Assisted Booking Sequence and Process Coordination Review
+
+AI was used to produce an initial architecture for coordinating the required Booking fulfilment sequence:
+
+`AcceptQuotation -> ReserveCapacity -> ProcessPayment / ValidateCredit -> ConfirmBooking -> CreateShipment`
+
+The generated sequence was reviewed against the approved Domain Design, Context Map, Event Storming model, and unresolved business hotspots.
+
+The main review objective was to prevent cross-context workflow coordination from leaking into individual Domain Models or from silently resolving business questions that remained open.
+
+### 1. Direct Module Chaining Was Rejected
+
+**AI-assisted option reviewed**
+
+One possible implementation shape was a direct workflow chain:
+
+`Pricing -> Voyage -> Payment -> Booking -> Shipment`
+
+**Problem identified**
+
+Although this appears simple, it would cause each module to know which business step comes next.
+
+For example:
+
+- Pricing would need to know that capacity reservation follows Quotation acceptance;
+- Voyage would need to know that Payment follows successful reservation;
+- Payment would need to know that Booking confirmation follows successful settlement;
+- Booking could become responsible for initiating Shipment creation.
+
+This would distribute end-to-end process knowledge across multiple modules and weaken the domain boundaries established earlier.
+
+It would also make failure handling, retries, workflow visibility, and future module extraction harder.
+
+**Candidate decision**
+
+I rejected direct module-to-module workflow chaining.
+
+Each Bounded Context remains responsible only for its own authoritative decision.
+
+Cross-context workflow progression is coordinated separately.
+
+---
+
+### 2. Explicit Process Manager Selected
+
+**AI-assisted option reviewed**
+
+AI compared direct chaining with an explicit Application-level Process Manager.
+
+**Candidate decision**
+
+I selected:
+
+`BookingFulfilmentProcessManager`
+
+as an Application-level coordinator inside the Booking Module.
+
+The Process Manager is not:
+
+- an Aggregate;
+- an Entity;
+- a Bounded Context;
+- a new business module;
+- an owner of the business rules implemented by the participating contexts.
+
+Its responsibility is only to coordinate the process.
+
+It may:
+
+- track or derive workflow progress;
+- correlate Booking and authoritative outcomes;
+- determine which process step comes next;
+- invoke explicit module capabilities;
+- stop or wait when the workflow cannot progress.
+
+It must not:
+
+- calculate a Quotation;
+- determine Agreement eligibility;
+- mutate Voyage capacity;
+- determine Payment success;
+- bypass Booking invariants;
+- create Shipment state directly.
+
+**Candidate rationale**
+
+The Process Manager is placed in the Booking Application layer because the workflow exists to advance the Booking commercial commitment.
+
+This does not mean Booking owns the other domains.
+
+The authoritative decisions remain distributed:
+
+- Pricing & Quotation owns Quotation acceptance;
+- Voyage & Capacity owns capacity reservation;
+- Commercial Relationship owns Agreement and commercial terms;
+- Payment & Settlement owns settlement outcome;
+- Booking owns confirmation;
+- Shipment Execution owns Shipment creation.
+
+The Process Manager coordinates those decisions without absorbing them.
+
+---
+
+### 3. Aggregate Transaction Boundaries Were Preserved
+
+**AI-assisted design**
+
+The workflow initially appeared as one continuous sequence.
+
+**Candidate review**
+
+I explicitly verified that a continuous sequence diagram must not imply one technical transaction.
+
+Each state-changing Aggregate decision has its own local transaction boundary:
+
+`Quotation acceptance transaction`
+→ commit
+
+`Capacity reservation transaction`
+→ commit
+
+`Payment / settlement transaction`
+→ commit
+
+`Booking confirmation transaction`
+→ commit
+
+`Shipment creation transaction`
+→ commit
+
+**Candidate decision**
+
+The end-to-end fulfilment process is not one database transaction.
+
+No distributed transaction or two-phase commit was introduced.
+
+The Process Manager coordinates already committed authoritative outcomes rather than extending one transaction across several Aggregates.
+
+---
+
+### 4. Failure Branches Initially Fell Through into the Happy Path
+
+**Initial AI-generated sequence**
+
+The first sequence diagram represented alternatives such as:
+
+- `CapacityReservationRejected`
+- `PaymentFailed`
+- unresolved Deferred Payment
+
+but after the alternative block, the diagram still continued to:
+
+`ConfirmBooking`
+
+**Problem identified**
+
+This made the visual model inconsistent with the business invariants.
+
+For example:
+
+`CapacityReservationRejected`
+must not be followed by Payment processing or Booking confirmation.
+
+Similarly:
+
+`PaymentFailed`
+must not be followed by Booking confirmation.
+
+An unresolved Deferred Payment condition must not silently continue into confirmation either.
+
+**Candidate correction**
+
+I changed the sequence to introduce explicit stop or wait points.
+
+The corrected behavior is:
+
+`CapacityReservationRejected`
+→ stop fulfilment
+→ no Payment
+→ no `ConfirmBooking`
+
+`PaymentFailed`
+→ stop fulfilment
+→ no `ConfirmBooking`
+
+`Deferred-payment requirement unresolved`
+→ wait / stop
+→ no `ConfirmBooking`
+
+`Booking cannot confirm`
+→ stop
+→ no Shipment creation
+
+This correction ensured that failure branches cannot accidentally fall through into the successful path.
+
+---
+
+### 5. Credit Ownership Was Assigned Too Early
+
+**Initial AI-generated sequence**
+
+One revision represented the credit branch as:
+
+`Process Manager`
+→ `Commercial Relationship`
+→ `ValidateCredit`
+→ `CreditApproved`
+
+**Problem identified**
+
+This implicitly made Commercial Relationship the definite owner of credit approval and the wider credit lifecycle.
+
+However, hotspot H-17 explicitly leaves unresolved questions about:
+
+- credit reservation;
+- credit consumption;
+- restoration;
+- concurrency;
+- final ownership of those responsibilities.
+
+The reviewed Domain Design only safely establishes that Commercial Relationship may own Agreement credit terms and related commercial evidence.
+
+**Candidate correction**
+
+I narrowed the interaction.
+
+Commercial Relationship may provide:
+
+- Agreement credit terms;
+- commercial credit evidence already supported by the Agreement model.
+
+The fulfilment workflow may proceed only when authoritative `CreditApproved` evidence exists.
+
+The exact owner of that approval and the wider credit lifecycle remains unresolved under H-17.
+
+I did not introduce:
+
+- a Credit Aggregate;
+- a Credit Module;
+- a new Credit Bounded Context.
+
+---
+
+### 6. Deferred Payment Was Intentionally Kept Unresolved
+
+**AI pressure reviewed**
+
+A complete sequence diagram naturally encourages filling every branch with a command and successful outcome.
+
+**Problem identified**
+
+The challenge identifies Deferred Payment as an allowed commercial arrangement but does not define the exact condition that satisfies it.
+
+Inventing a command such as:
+
+`ApproveDeferredPayment`
+
+or an event such as:
+
+`DeferredPaymentApproved`
+
+would create unsupported business behavior.
+
+**Candidate decision**
+
+I left the branch explicitly unresolved:
+
+`Deferred-payment condition`
+→ `H-09b`
+
+The Process Manager stops or waits until authoritative business evidence exists.
+
+No artificial Domain Event, Aggregate, or approval rule was introduced.
+
+---
+
+### 7. Shipment Creation Was Kept Outside Booking Confirmation
+
+**Architecture possibility reviewed**
+
+Because Shipment creation immediately follows Booking confirmation in the required flow, it could be tempting to create Shipment within the Booking confirmation transaction.
+
+**Problem identified**
+
+Booking and Shipment belong to different Bounded Contexts and different Aggregate consistency boundaries.
+
+Combining them would incorrectly turn:
+
+`ConfirmBooking -> CreateShipment`
+
+into one atomic transaction.
+
+It would also conflict with the accepted assumption that Shipment creation failure does not automatically reverse Booking confirmation.
+
+**Candidate decision**
+
+The sequence remains:
+
+`Booking transaction commits`
+→ `BookingConfirmed`
+→ Process Manager advances
+→ `CreateShipment`
+→ separate Shipment transaction
+
+If Shipment creation fails:
+
+`ShipmentCreationFailed`
+
+but Booking remains:
+
+`Confirmed`
+
+under A-10.
+
+Recovery is intentionally deferred to the Consistency and Failure Handling design.
+
+---
+
+### 8. Sync / Async Transport Was Deliberately Deferred
+
+**AI-assisted consideration**
+
+The workflow naturally raises questions about whether each interaction should use:
+
+- synchronous calls;
+- asynchronous events;
+- HTTP;
+- messaging;
+- a broker.
+
+**Candidate decision**
+
+I separated logical dependency from transport mechanism.
+
+For example:
+
+Capacity reservation must produce an authoritative outcome before Booking confirmation may proceed.
+
+That requirement does not automatically imply synchronous HTTP communication.
+
+Likewise, Payment may complete later through an external provider, but that does not automatically justify Kafka.
+
+Therefore Section 6 defines:
+
+- required authoritative outcomes;
+- process ordering;
+- transaction boundaries;
+- stop/wait conditions;
+
+while concrete communication and reliability mechanisms remain deferred to later architecture sections.
+
+---
+
+### Booking Sequence Review Outcome
+
+AI was useful for comparing workflow-coordination alternatives and generating the initial sequence model, but the final process architecture remained candidate-owned.
+
+The final reviewed decisions are:
+
+- direct module-to-module workflow chaining is rejected;
+- `BookingFulfilmentProcessManager` coordinates the cross-context process;
+- the Process Manager lives in the Booking Application layer;
+- it coordinates but does not own participating Domain decisions;
+- every Aggregate operation retains its own transaction boundary;
+- capacity, Payment, unresolved Deferred Payment, and Booking-confirmation failures stop the happy path;
+- Credit ownership remains unresolved under H-17;
+- Shipment creation occurs after Booking confirmation in a separate transaction;
+- Shipment failure does not automatically revert Booking confirmation;
+- concrete sync/async and reliability mechanisms remain deferred.
+
+This review prevented the AI-generated sequence from turning process coordination into Domain ownership, from visually bypassing failure conditions, or from resolving unresolved business rules merely to complete the diagram.

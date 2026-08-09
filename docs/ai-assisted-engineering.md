@@ -6,6 +6,68 @@ My overall approach was:
 
 **AI proposes → I review against the requirements and approved architecture → I correct or reject → the final decision remains candidate-owned.**
 
+### Tools Used
+
+- **OpenAI ChatGPT** — requirements analysis, Event Storming review, domain modelling discussion, architecture reasoning, failure and reliability analysis, code review, and candidate validation.
+- **OpenAI Codex** — repository-aware document/code generation, implementation of the Create Booking vertical slice, iterative corrections, build/test fixes, and repository auditing.
+
+These tools were assistants, not architecture decision-makers.
+
+### Representative Prompt Examples
+
+**Prompt Example 1 — Requirements Analysis**
+
+> Act as a Domain-Driven Design business analyst.
+>
+> Analyze only the supplied Backend Architecture Challenge.
+>
+> Produce:
+> 1. Explicit business requirements
+> 2. Business rules and invariants
+> 3. Ambiguities
+> 4. Open business questions
+> 5. Reasonable assumptions, clearly labelled as assumptions
+> 6. A draft ubiquitous language glossary
+>
+> Do not propose technical architecture.
+>
+> For each extracted item, identify the supporting section of the challenge.
+
+I reviewed that output rather than accepting it blindly. Unsupported or overreaching suggestions were rejected or reclassified. Representative examples:
+
+- Capacity Reservation TTL was rejected as unsupported.
+- Technical Payment Retry was separated from Business Payment Retry.
+- Shipment cardinality remained unresolved.
+
+**Prompt Example 2 — Create Booking Implementation**
+
+> Implement only the Create Booking vertical slice.
+>
+> Preserve the reviewed Modular Monolith and Lightweight Hexagonal Architecture.
+>
+> Agreement eligibility must succeed before Booking creation.
+>
+> Booking must not access Commercial persistence directly.
+>
+> `BookingCreated` remains a Domain Event.
+>
+> Do not introduce Kafka, RabbitMQ, MediatR, CQRS, Event Sourcing, or Saga frameworks.
+>
+> Keep the implementation deliberately small.
+>
+> Build the solution and run all tests before claiming completion.
+
+The generated implementation was reviewed before acceptance. Representative corrections included:
+
+- `Booking` namespace/type collision
+- unsafe Value Object construction
+- `Origin` and `Destination` missing as Value Objects
+- Commercial eligibility incorrectly placed in the API Host
+- shared DbContext weakening module isolation
+- Commercial Domain → Application dependency violation
+- EF Core version and mapping issues
+- Testcontainer connection-string configuration
+
 ### 1. Requirements Analysis
 
 AI helped me extract requirements, invariants, assumptions, ambiguities, and open questions.
@@ -22,6 +84,8 @@ For example:
 A key principle was keeping a clear distinction between:
 
 **Explicit Requirement / Derived Behavior / Assumption / Open Question**
+
+This also meant reviewing every generated statement against the source challenge and the approved architecture before keeping it.
 
 ### 2. Event Storming
 

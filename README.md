@@ -36,6 +36,88 @@ Microservices were not selected because the challenge does not provide evidence 
 
 The documented future fulfilment workflow uses an explicit `BookingFulfilmentProcessManager` for cross-module coordination, but that is a design decision only and is not implemented in the current source slice.
 
+## Important Trade-offs
+
+### Modular Monolith vs Microservices
+
+Selected: **Modular Monolith**
+
+Benefits:
+
+- lower operational complexity
+- lower distributed-system complexity
+- simpler local development
+- easier local consistency
+- explicit module boundaries without requiring distributed deployment
+
+Costs:
+
+- less independent deployment flexibility
+- less independent scaling flexibility
+- weaker runtime isolation than independently deployed services
+
+Revisit when there is evidence requiring:
+
+- independent deployment
+- independent scaling
+- separate team ownership
+- stronger fault isolation
+
+Principle:
+
+**Microservice-ready, not Microservice-first.**
+
+### Lightweight Hexagonal Architecture
+
+Benefits:
+
+- Domain remains independent from ASP.NET Core, EF Core, PostgreSQL, and infrastructure concerns
+- dependencies point inward
+- module boundaries are easier to test
+
+Costs:
+
+- requires some ports, adapters, and mapping
+- slightly more code than direct framework coupling
+
+Unnecessary abstractions are intentionally avoided.
+
+### Explicit `BookingFulfilmentProcessManager`
+
+Benefits:
+
+- centralizes cross-module fulfilment coordination
+- prevents workflow knowledge from being distributed across Pricing, Voyage, Payment, Booking, and Shipment
+
+Costs:
+
+- introduces durable coordination state
+- requires idempotency, recovery, and progression tracking
+
+It coordinates authoritative outcomes but does not own the business decisions of other modules.
+
+`BookingFulfilmentProcessManager` is architecturally designed but **not implemented** in the current source slice.
+
+### One PostgreSQL Database with Module Boundaries
+
+Benefits:
+
+- simpler deployment for the current Modular Monolith
+- avoids premature distributed database complexity
+
+Costs:
+
+- physical database isolation is weaker than separate databases
+- module isolation must be enforced structurally
+
+Current module ownership is protected through:
+
+- separate DbContexts
+- separate schemas
+- explicit contracts
+- no cross-module ORM navigation
+- no direct cross-module persistence access
+
 ## Modules
 
 Reviewed modules:
@@ -162,6 +244,17 @@ Relevant reviewed rules for the implemented slice:
 
 The Agreement-to-Customer ownership check follows accepted assumption **A-03**. It is used for the current slice, but it is still part of the reviewed assumption set rather than a broader newly invented business model.
 
+## Main Assumptions
+
+These are reviewed assumptions used to shape the current solution. They are assumptions, not explicit source requirements.
+
+- A Draft Booking may initially contain zero `ContainerRequests`; at least one is required before requesting a Quotation.
+- An Agreement belongs to the Booking Customer under accepted assumption `A-03`.
+- Material pricing changes may invalidate an existing Quotation.
+- Capacity reservation is treated as all-or-nothing for the current design.
+- Booking cancellation releases unused reserved capacity under accepted assumption `A-08`.
+- Shipment creation failure does not automatically undo Booking confirmation under accepted assumption `A-10`.
+
 ## Domain Event
 
 `BookingCreated` is currently a **Domain Event**.
@@ -196,6 +289,44 @@ Important constraints preserved in code:
 - module communication uses explicit contracts rather than shared ORM objects.
 
 This is **not** a separate-physical-database design.
+
+## Known Limitations
+
+These are deliberate limitations of the challenge solution rather than hidden defects.
+
+- Only the Create Booking vertical slice is implemented end-to-end.
+- Pricing is architecturally designed but not implemented.
+- Voyage / Capacity is architecturally designed but not implemented.
+- Payment is architecturally designed but not implemented.
+- Shipment is architecturally designed but not implemented.
+- `BookingFulfilmentProcessManager` is designed but not implemented.
+- Transactional Outbox and durable continuation dispatcher are designed but not implemented.
+- No real Payment Provider integration is implemented.
+- No Kafka or RabbitMQ broker is currently used.
+- Several business hotspots remain intentionally unresolved.
+- Current PostgreSQL startup initialization is challenge-oriented and is not presented as a production-grade database migration or deployment strategy.
+- The solution does not implement the entire shipping-industry domain.
+
+## Future Improvements
+
+These are possible evolutionary steps supported by the approved architecture. They are not requirements for completing the current challenge.
+
+- Implement Add Container Request.
+- Implement Request Quotation.
+- Implement Pricing capability and Quotation lifecycle.
+- Implement Voyage capacity reservation.
+- Implement Payment and Credit/Deferred branches once unresolved business rules are clarified.
+- Implement Confirm Booking.
+- Implement Shipment creation.
+- Implement `BookingFulfilmentProcessManager`.
+- Implement Transactional Outbox where committed state must reliably trigger later processing.
+- Implement durable continuation processing.
+- Introduce selective Inbox or processed-message deduplication for duplicate-sensitive consumers.
+- Introduce stable `OperationId` handling for unknown-outcome operations such as `ReserveCapacity`.
+- Resolve documented business hotspots with stakeholders.
+- Introduce a message broker only if future asynchronous or distributed requirements justify it.
+- Revisit Microservice extraction only when operational, scaling, team, or deployment evidence justifies it.
+- Replace challenge-oriented database initialization with an appropriate production migration strategy if the system evolves toward production.
 
 ## Running The Project
 

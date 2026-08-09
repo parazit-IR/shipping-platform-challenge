@@ -1,10 +1,10 @@
 ## AI-Assisted Engineering — Meeting Summary
 
-In this challenge, I used AI as an **analysis and drafting assistant**, not as the architecture decision-maker.
+In this challenge, I used AI as an **analysis, drafting, and implementation assistant**, not as the architecture decision-maker.
 
 My overall approach was:
 
-**AI proposes → I review against the requirements → I correct or reject → the final decision remains candidate-owned.**
+**AI proposes → I review against the requirements and approved architecture → I correct or reject → the final decision remains candidate-owned.**
 
 ### 1. Requirements Analysis
 
@@ -114,6 +114,7 @@ One important principle is:
 For example:
 
 `ReserveCapacity`
+
 commits successfully.
 
 If the Booking is later cancelled:
@@ -148,15 +149,11 @@ This is a **forward recovery** scenario.
 
 ### 7. Reliability Strategy
 
-For reliability, I did not claim exactly-once delivery.
+For reliability, I deliberately did not claim end-to-end exactly-once delivery.
 
-The selected model is:
+The selected reliability model is:
 
-**At-least-once delivery
-
-* Idempotency
-* Local atomic transactions
-  = Effectively-once business effects**
+**At-least-once delivery + Idempotency + Local atomic transactions = Effectively-once business effects**
 
 For producer-side reliability, I selected **Transactional Outbox**.
 
@@ -194,11 +191,46 @@ is a valid business outcome and should not go to a DLQ.
 
 A message that repeatedly fails because of a technical processing problem may instead go to a failed-message or quarantine mechanism.
 
+### 8. Create Booking Vertical Slice — AI-Assisted Implementation Review
+
+AI was used to generate the initial `Create Booking` vertical slice and to iterate on candidate-reviewed corrections.
+
+The initial implementation was not accepted as-is.
+
+During review, several issues were identified and corrected:
+
+* a `Booking` namespace/type collision caused a build failure and was fixed without weakening the domain naming;
+* identifier Value Objects were changed to prevent invalid public construction;
+* `Origin` and `Destination` were implemented as Value Objects to match the reviewed Domain Design;
+* Agreement eligibility logic was moved out of the API Host into the Commercial module, preserving Commercial as the authoritative context;
+* Booking and Commercial persistence were separated into `BookingDbContext` and `CommercialDbContext`;
+* a Commercial Domain → Application dependency was corrected to preserve the intended dependency direction;
+* EF Core package versions and PostgreSQL column mappings were aligned;
+* integration-test configuration was corrected so the API used the PostgreSQL Testcontainer connection rather than the normal local database.
+
+The final candidate-reviewed implementation preserved the documented architecture:
+
+* Booking and Commercial remain independent modules.
+* `BookingCreated` remains a Domain Event.
+* Draft Booking may initially have no `ContainerRequest`.
+* Agreement eligibility is checked before Booking creation.
+* Booking does not directly access Commercial persistence.
+* Commercial remains authoritative for Agreement eligibility.
+* Module persistence boundaries remain separate even though the modules currently use the same PostgreSQL database.
+
+Final verification:
+
+* Build: 0 warnings, 0 errors
+* Booking tests: 16 passed
+* Commercial tests: 2 passed
+* API integration tests: 2 passed
+* Total: 20 passed, 0 failed, 0 skipped
+
 ## Final Summary
 
 If I had to summarize my AI-assisted approach in one statement:
 
-> I used AI to accelerate requirements analysis, Event Storming, domain modelling, architecture exploration, and reliability design, but I treated every AI output as a proposal. I validated it against the challenge, rejected unsupported assumptions, preserved unresolved business questions, and kept the final domain and architecture decisions candidate-owned.
+> I used AI to accelerate requirements analysis, Event Storming, domain modelling, architecture exploration, reliability design, and initial implementation, but I treated every AI output as a proposal. I reviewed generated designs and code against the challenge and the approved architecture, rejected unsupported assumptions, corrected architectural and implementation defects, preserved unresolved business questions, and kept the final decisions candidate-owned.
 
 Good examples that demonstrate this ownership are:
 
@@ -212,3 +244,4 @@ Good examples that demonstrate this ownership are:
 * I rejected broker-first architecture.
 * I kept Kafka and RabbitMQ out of the current Modular Monolith.
 * I separated Domain Events, Integration Events, and durable internal process messages.
+* I reviewed and corrected AI-generated implementation where it violated module boundaries, dependency direction, domain modelling, persistence isolation, or test infrastructure.

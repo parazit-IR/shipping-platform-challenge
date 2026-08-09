@@ -1,0 +1,15 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: shipping-platform-postgres
+    environment:
+      POSTGRES_DB: shipping_platform
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - shipping-platform-postgres:/var/lib/postgresql/data
+
+volumes:
+  shipping-platform-postgres:
